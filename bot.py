@@ -583,7 +583,11 @@ async def websocket_endpoint(websocket: WebSocket):
             system_instruction=SYSTEM_PROMPT,
             voice=selected_voice,
             vad=GeminiVADParams(
-                start_sensitivity="START_SENSITIVITY_LOW"
+                # HIGH start sensitivity: short caller affirmations ("yup", "yes")
+                # after a "Sound good?" prompt must open a turn - LOW silently
+                # dropped them, leaving callers in dead air until they spoke a
+                # full sentence (Cannon billing-transfer call, 2026-12-13).
+                start_sensitivity="START_SENSITIVITY_HIGH"
             )
         ),
         tools=tools,
@@ -658,7 +662,7 @@ async def websocket_endpoint(websocket: WebSocket):
         pending_hangups.add(call_sid)
 
         # Send the tool result FIRST so Gemini receives the instruction to say goodbye
-        result = {"status": "hangup_initiated", "instruction": "You are now hanging up. Say a brief and polite goodbye to the user now before the connection is severed. BE SURE TO END BY SAYING THE TAGLINE: Come and Make It!"}
+        result = {"status": "hangup_initiated", "instruction": "You are now hanging up. Say a brief and polite goodbye and end with the tagline: Come and Make It! Say the tagline exactly once, as the very last words before the connection is severed. Do not repeat it or say goodbye again after it."}
         call_logger.info(f"Sending tool result to Gemini Live for function={params.function_name}, tool_result_message=" + str(result))
         await params.result_callback(result)
         
