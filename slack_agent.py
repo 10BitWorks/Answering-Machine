@@ -397,6 +397,9 @@ async def update_live_call_slack_session(call_sid: str, cnam_name: str, summary:
     session["last_update"] = now
 
     cnam = session.get("cnam_name") or cnam_name or "Caller"
+    # Persist the effective display name so the after-call card uses it even
+    # when the session started without CNAM (e.g. a contact created mid-call).
+    session["display_name"] = cnam
     c_number = session.get("caller_number") or caller_number
     c_loc = session.get("caller_location") or caller_location
     url = session.get("crm_url") or crm_url
@@ -427,7 +430,7 @@ async def update_live_call_slack_session(call_sid: str, cnam_name: str, summary:
             logger.error(f"Error updating live call Slack message: {e}")
 
 
-async def finalize_live_call_slack_session(payload: dict, tasks: list = None):
+async def finalize_live_call_slack_session(payload: dict, tasks: list = None, ai_cost: str = ""):
     """
     Finalizes the live call message to the after-call layout and uploads the recording MP3 into the main channel.
     """
@@ -444,18 +447,17 @@ async def finalize_live_call_slack_session(payload: dict, tasks: list = None):
     else:
         duration_str = ""
 
-    summary_from_payload = payload.get("Summary", "")
+    summary_from_payload = payload.get("Summary", "").replace("**", "*")
     raw_recording_url = payload.get("RecordingUrl", "")
-
     session = active_slack_sessions.get(call_sid)
     slack_token = os.getenv("SLACK_BOT_TOKEN")
     channel_id = session["channel"] if session else (os.getenv("SLACK_CHANNEL_ID") or os.getenv("RECORDING_SLACK_CHANNEL_ID"))
     thread_ts = session["ts"] if session else None
     
-    cnam_name = (session.get("cnam_name") if session else None) or payload.get("CallerName", "")
+    cnam_name = (session.get("cnam_name") if session else None) or (session.get("display_name") if session else None) or payload.get("CallerName", "")
     crm_url = session.get("crm_url") if session else None
     
-    summary = summary_from_payload or (session.get("summary") if session else "")
+    summary = (summary_from_payload or (session.get("summary") if session else "")).replace("**", "*")
     final_tasks = tasks or (session.get("tasks") if session else []) or []
 
     caller_number = (session.get("caller_number") if session else None) or caller
@@ -479,7 +481,8 @@ async def finalize_live_call_slack_session(payload: dict, tasks: list = None):
         sources=sources,
         caller_number=caller_number,
         caller_location=caller_location,
-        call_cost=call_cost
+        call_cost=call_cost,
+        ai_cost=ai_cost
     )
 
     loc_str = f" · ⬢ {caller_location}" if caller_location else ""
@@ -796,6 +799,8 @@ async def summarize_recording_and_post(call_sid: str, authed_recording_url: str)
     if not summary_text:
         logger.warning(f"No recording summary produced for call {call_sid}.")
         return
+    # Gemini emits markdown bold; Slack mrkdwn uses single asterisks
+    summary_text = summary_text.replace("**", "*")
 
     # Post into the call's thread (or the channel) as a follow-up
     body = {

@@ -109,6 +109,8 @@ active_calls = {} # {call_sid: {"from": ..., "to": ...}}
 call_transcripts = {} # {call_sid: "transcript text"}
 call_summaries = {} # {call_sid: "summary text"}
 call_turn_tasks = {} # {call_sid: [task_dicts]}
+call_speech_trackers = {} # {call_sid: SpeechTracker} - live task objects, freshest at teardown
+call_metrics_loggers = {} # {call_sid: MetricsLogger} - for AI cost accounting
 
 
 
@@ -299,8 +301,15 @@ async def recording_callback(request: Request):
         else:
             payload["Summary"] = "Call was too short to summarize."
 
+    # Prefer the SpeechTracker's live task objects - the call_turn_tasks
+    # snapshot can be stale (bot output arriving after the last on_turn_update).
+    tracker = call_speech_trackers.pop(call_sid, None)
     tasks = call_turn_tasks.pop(call_sid, [])
-    await finalize_live_call_slack_session(payload, tasks)
+    if tracker is not None and tracker.tasks:
+        tasks = tracker.tasks
+    metrics_logger = call_metrics_loggers.pop(call_sid, None)
+    ai_cost = metrics_logger.ai_cost_estimate() if metrics_logger else ""
+    await finalize_live_call_slack_session(payload, tasks, ai_cost=ai_cost)
 
     # Follow-up: feed the full recording (including any transferred portion) to
     # Gemini for a whole-call summary, posted into the Slack thread. Runs in the
@@ -622,6 +631,8 @@ async def websocket_endpoint(websocket: WebSocket):
 
     speech_tracker = SpeechTracker(call_history, on_turn_update=on_turn_update, call_logger=call_logger)
     metrics_logger = MetricsLogger(call_logger=call_logger)
+    call_speech_trackers[call_sid] = speech_tracker
+    call_metrics_loggers[call_sid] = metrics_logger
     caller_muter = CallerMuter(speech_tracker)
 
     
@@ -883,6 +894,12 @@ async def websocket_endpoint(websocket: WebSocket):
         result_data = await civicrm_agent.create_contact(first, last, caller_number, org)
         if result_data["success"]:
             caller_contact_id = result_data["contact_id"]
+            # Update the caller's display name and CRM link so the Slack card
+            # and post-call message show the real name instead of the number.
+            nonlocal caller_display_name, crm_url
+            if first or last:
+                caller_display_name = f"{first} {last}".strip().title()
+            crm_url = f"https://10bitworks.org/wp-admin/admin.php?page=CiviCRM&q=civicrm%2Fcontact%2Fview&reset=1&cid={caller_contact_id}"
             call_logger.info(f"Sending tool result to Gemini Live for function={params.function_name}, tool_result_message=" + str({"status": "success", "message": result_data["message"]}))
             await params.result_callback({"status": "success", "message": result_data["message"]})
         else:
