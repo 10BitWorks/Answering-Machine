@@ -1,5 +1,6 @@
 import os
 import asyncio
+import base64
 import time
 import math
 import re
@@ -703,6 +704,117 @@ async def finalize_live_call_slack_session(payload: dict, tasks: list = None):
             except Exception as e:
                 logger.error(f"Webhook fallback failed: {e}")
     active_slack_sessions.pop(call_sid, None)
+
+
+async def summarize_recording_and_post(call_sid: str, authed_recording_url: str):
+    """Background task: download the full Twilio recording, have Gemini summarize
+    the ENTIRE call (including any transferred human-to-human portion, which the
+    in-call text transcript never covers), and post the summary into the call's
+    Slack thread as a follow-up under the after-call message."""
+    session = active_slack_sessions.get(call_sid)
+    slack_token = os.getenv("SLACK_BOT_TOKEN")
+    channel_id = session["channel"] if session else (os.getenv("SLACK_CHANNEL_ID") or os.getenv("RECORDING_SLACK_CHANNEL_ID"))
+    thread_ts = session["ts"] if session else None
+    cnam = (session.get("cnam_name") if session else None) or "Caller"
+
+    if not slack_token or not channel_id:
+        logger.warning(f"No Slack token/channel for call {call_sid}; skipping recording summary.")
+        return
+
+    api_key = os.getenv("GOOGLE_API_KEY")
+    if not api_key:
+        logger.warning(f"GOOGLE_API_KEY not set; skipping recording summary for call {call_sid}.")
+        return
+
+    # Download the recording (Twilio may briefly 404 right after the status
+    # callback fires, so retry).
+    audio_bytes = None
+    account_sid = os.getenv("TWILIO_ACCOUNT_SID")
+    auth_token = os.getenv("TWILIO_AUTH_TOKEN")
+    auth = (account_sid, auth_token) if (account_sid and auth_token) else None
+
+    async with httpx.AsyncClient(timeout=60.0) as client:
+        for attempt in range(1, 4):
+            try:
+                clean_url = authed_recording_url
+                if "@" in clean_url:
+                    clean_url = "https://" + clean_url.split("@", 1)[1]
+                if not clean_url.endswith(".mp3"):
+                    clean_url += ".mp3"
+                res = await client.get(clean_url, auth=auth, follow_redirects=False)
+                if res.status_code in (301, 302, 303, 307, 308):
+                    redirect_url = res.headers.get("Location") or res.headers.get("location")
+                    if redirect_url:
+                        async with httpx.AsyncClient(timeout=60.0) as s3_client:
+                            s3_res = await s3_client.get(redirect_url, follow_redirects=True)
+                            if s3_res.status_code == 200:
+                                audio_bytes = s3_res.content
+                    if not audio_bytes:
+                        raise RuntimeError(f"redirect ended in HTTP {s3_res.status_code if redirect_url else 'no location'}")
+                elif res.status_code == 200:
+                    audio_bytes = res.content
+                else:
+                    raise RuntimeError(f"HTTP {res.status_code}")
+                if audio_bytes:
+                    logger.info(f"Downloaded recording for call {call_sid} on attempt {attempt} ({len(audio_bytes)} bytes)")
+                    break
+            except Exception as e:
+                logger.warning(f"Recording download attempt {attempt} for call {call_sid} failed: {e}")
+            if attempt < 3:
+                await asyncio.sleep(10.0)
+
+    if not audio_bytes:
+        logger.error(f"Could not download recording for call {call_sid}; skipping recording summary.")
+        return
+
+    # Summarize the full call from the audio via Gemini
+    summary_text = ""
+    try:
+        b64 = base64.b64encode(audio_bytes).decode("ascii")
+        prompt = (
+            "You are summarizing a complete phone call recording for the 10BitWorks makerspace team. "
+            "The call begins with an automated AI phone receptionist and MAY include a transferred "
+            "portion where the caller then speaks directly with a staff member or their voicemail - "
+            "include everything that happens after any transfer as well. Summarize: who called and why, "
+            "what the AI receptionist told them, whether the call was transferred and to whom, what was "
+            "discussed in the transferred portion, and any outcomes or follow-ups. 3-6 sentences, plain text."
+        )
+        async with httpx.AsyncClient(timeout=120.0) as client:
+            res = await client.post(
+                f"https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-lite-latest:generateContent?key={api_key}",
+                json={"contents": [{"parts": [
+                    {"text": prompt},
+                    {"inline_data": {"mime_type": "audio/mpeg", "data": b64}},
+                ]}]},
+            )
+            res.raise_for_status()
+            data = res.json()
+            summary_text = (data.get("candidates", [{}])[0].get("content", {}).get("parts", [{}])[0].get("text") or "").strip()
+    except Exception as e:
+        logger.error(f"Gemini audio summarization failed for call {call_sid}: {e}")
+
+    if not summary_text:
+        logger.warning(f"No recording summary produced for call {call_sid}.")
+        return
+
+    # Post into the call's thread (or the channel) as a follow-up
+    body = {
+        "channel": channel_id,
+        "text": f"*📼 Full-call summary (from the recording, including any transferred portion)*\n{summary_text}",
+    }
+    if thread_ts:
+        body["thread_ts"] = thread_ts
+    try:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            headers = {"Authorization": f"Bearer {slack_token}"}
+            res = await client.post("https://slack.com/api/chat.postMessage", headers=headers, json=body)
+            data = res.json()
+            if data.get("ok"):
+                logger.info(f"Posted recording summary to Slack for call {call_sid}")
+            else:
+                logger.error(f"Slack chat.postMessage failed for recording summary: {data}")
+    except Exception as e:
+        logger.error(f"Error posting recording summary to Slack for call {call_sid}: {e}")
 
 
 def send_slack_knowledge_gap_notification(observation: str, logger_instance=None):

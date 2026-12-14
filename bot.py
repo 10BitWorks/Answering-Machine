@@ -48,6 +48,7 @@ from slack_agent import (
     start_live_call_slack_session,
     update_live_call_slack_session,
     finalize_live_call_slack_session,
+    summarize_recording_and_post,
     send_slack_knowledge_gap_notification,
     get_slack_session_by_ts,
     get_slack_session_by_channel
@@ -300,6 +301,12 @@ async def recording_callback(request: Request):
 
     tasks = call_turn_tasks.pop(call_sid, [])
     await finalize_live_call_slack_session(payload, tasks)
+
+    # Follow-up: feed the full recording (including any transferred portion) to
+    # Gemini for a whole-call summary, posted into the Slack thread. Runs in the
+    # background so Twilio's webhook gets its 204 immediately.
+    if payload.get("RecordingUrl"):
+        asyncio.create_task(summarize_recording_and_post(call_sid, payload["RecordingUrl"]))
     return Response(status_code=204)
 
 
