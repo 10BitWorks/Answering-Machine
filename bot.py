@@ -1202,8 +1202,8 @@ async def websocket_endpoint(websocket: WebSocket):
         
         detail_block = ""
         if caller_name:
-            detail_block = f"CURRENT CALLER INFO: Unrecognized caller identified via CNAM (Caller ID) as {caller_name}. When creating a contact with create_my_contact_record, if the caller's spoken name phonetically matches the CNAM spelling (e.g. sound-alikes or homophones), prefer and use the exact spelling from CNAM. Ask for spelling clarification if the spoken name differs significantly, and do NOT create a contact if the caller indicates they are already an existing member."
-            greeting = f"'You've reached the answering machine for 10BitWorks -- San Antonio's largest member-supported makerspace! It looks like this is your first time calling -- may I have your first name, last name, and reason for calling?'"
+            detail_block = f"CURRENT CALLER INFO: Unrecognized caller identified via CNAM (Caller ID) as {caller_name}. When creating a contact with create_my_contact_record, if the caller's spoken name phonetically matches the CNAM spelling (e.g. sound-alikes or homophones), prefer and use the exact spelling from CNAM. Ask for spelling clarification if the spoken name given does not sound like {caller_name}. Do NOT create a contact if the caller indicates they are already an existing member/contact - tell them they need to update their number on file."
+            greeting = f"'You've reached the Answering Machine for 10BitWorks -- San Antonio's largest member-supported makerspace! It looks like this is your first time calling -- before I help you, may I have your first AND last name?'"
         else:
             greeting = "'You've reached the answering machine for 10BitWorks -- San Antonio's largest member-supported makerspace! May I have your first name, last name, and reason for calling?'"
         
@@ -1249,7 +1249,7 @@ async def websocket_endpoint(websocket: WebSocket):
             
             member_status_header = "ACTIVE MEMBER" if is_active_member else "INACTIVE/NON-MEMBER"
             detail_block = f"CURRENT CALLER INFO: Recognized Contact (ID: {caller_contact_id}) - Status: {member_status_header}.\n\n{names_str}\n\n{membership_str}\n\n{contact_details}\n\n{relationships}\n\n{activities}"
-            greeting = f"'You've reached the answering machine for 10BitWorks, San Antonio's largest member-supported makerspace! How can I help you today, {greet_name}?'"
+            greeting = f"'10BitWorks Answering Machine here -- what's cooking, {greet_name}?'"
 
         # Start live Slack tracking session with CNAM data only for top Card block
         asyncio.create_task(start_live_call_slack_session(
