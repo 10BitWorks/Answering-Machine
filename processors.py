@@ -1,5 +1,6 @@
 import asyncio
 from pipecat.processors.frame_processor import FrameProcessor, FrameDirection
+from pipecat.metrics.metrics import LLMUsageMetricsData
 from pipecat.frames.frames import (
     Frame,
     BotStartedSpeakingFrame,
@@ -78,21 +79,28 @@ class SpeechTracker(FrameProcessor):
         if not user_turns:
             return
 
-        # Update tasks while preserving task_ids and details_text
+        # Update tasks while preserving task_ids, details_text, and any bot
+        # output captured from transcription events. The context rebuild runs
+        # on every frame and the assistant message may not have landed in the
+        # context yet - without the output fallback, a rebuild WIPES bot lines
+        # that were captured earlier (missing agent lines in the Slack
+        # transcript dropdown).
         new_tasks = []
         for idx, turn in enumerate(user_turns, 1):
             task_id = f"task_{idx}"
             existing_detail = ""
             existing_status = ""
+            existing_output = ""
             if idx - 1 < len(self.tasks):
                 existing_detail = self.tasks[idx - 1].get("details_text", "")
                 existing_status = self.tasks[idx - 1].get("status", "")
-                
+                existing_output = self.tasks[idx - 1].get("output_text", "")
+
             new_task = {
                 "task_id": task_id,
                 "title": turn["title"],
                 "status": turn["status"],
-                "output_text": turn["output_text"],
+                "output_text": turn["output_text"] or existing_output,
                 "details_text": existing_detail or turn["details_text"]
             }
             new_tasks.append(new_task)
@@ -177,15 +185,52 @@ class SpeechTracker(FrameProcessor):
 
 class MetricsLogger(FrameProcessor):
     """
-    Custom Pipecat FrameProcessor for extracting and logging token usage metrics natively.
+    Custom Pipecat FrameProcessor for extracting and logging token usage metrics
+    natively, and accumulating them for per-call AI cost accounting.
     """
+    # Gemini 3.8 Live pricing estimate (USD). Google publishes audio rates per
+    # minute ($0.005/min input, $0.018/min output); Gemini audio is tokenized
+    # at ~25 tokens/second. Text token rates are estimates for the flash tier.
+    AUDIO_IN_PER_MIN = 0.005
+    AUDIO_OUT_PER_MIN = 0.018
+    AUDIO_TOKENS_PER_SEC = 25
+    TEXT_IN_PER_MTOK = 0.15
+    TEXT_OUT_PER_MTOK = 0.60
+
     def __init__(self, call_logger):
         super().__init__()
         self.call_logger = call_logger
+        self.prompt_tokens = 0
+        self.completion_tokens = 0
+        self.input_audio_tokens = 0
+        self.output_audio_tokens = 0
+
+    def ai_cost_estimate(self):
+        """Estimated Gemini cost for the whole call, or None if no usage seen."""
+        if not (self.prompt_tokens or self.completion_tokens):
+            return None
+        in_min = self.input_audio_tokens / self.AUDIO_TOKENS_PER_SEC / 60
+        out_min = self.output_audio_tokens / self.AUDIO_TOKENS_PER_SEC / 60
+        text_in = max(0, self.prompt_tokens - self.input_audio_tokens)
+        text_out = max(0, self.completion_tokens - self.output_audio_tokens)
+        cost = (
+            in_min * self.AUDIO_IN_PER_MIN
+            + out_min * self.AUDIO_OUT_PER_MIN
+            + text_in / 1e6 * self.TEXT_IN_PER_MTOK
+            + text_out / 1e6 * self.TEXT_OUT_PER_MTOK
+        )
+        return f"${cost:.3f}"
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         await super().process_frame(frame, direction)
         if isinstance(frame, MetricsFrame):
+            for data in frame.data:
+                if isinstance(data, LLMUsageMetricsData):
+                    usage = data.value
+                    self.prompt_tokens += usage.prompt_tokens
+                    self.completion_tokens += usage.completion_tokens
+                    self.input_audio_tokens += usage.input_audio_tokens or 0
+                    self.output_audio_tokens += usage.output_audio_tokens or 0
             if self.call_logger:
                 # Stringify the frame data naturally
                 self.call_logger.info(f"Metrics: {frame}")

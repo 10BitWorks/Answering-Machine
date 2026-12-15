@@ -1,5 +1,6 @@
 import os
 import asyncio
+import base64
 import time
 import math
 import re
@@ -9,6 +10,7 @@ from loguru import logger
 
 # Active Slack sessions store: {call_sid: {"ts": str, "channel": str, "last_update": float, "cnam_name": str, "caller_number": str, "caller_location": str, "crm_url": str, "summary": str, "tasks": list, "context": object, "speech_tracker": object}}
 active_slack_sessions = {}
+after_call_posts = {}  # {call_sid: {channel, ts, blocks, text}} - main after-call post, for recording-summary updates
 
 def format_us_phone(phone_str: str) -> str:
     """
@@ -37,6 +39,11 @@ def get_slack_session_by_channel(channel: str) -> dict:
         matching.sort(key=lambda s: s.get("last_update", 0), reverse=True)
         return matching[0]
     return None
+
+
+def get_slack_session_by_call(call_sid: str) -> dict:
+    """Look up the live Slack session by Twilio call SID."""
+    return active_slack_sessions.get(call_sid)
 
 def build_rich_text_object(text: str) -> dict:
     """Helper to wrap string text into Slack rich_text block element."""
@@ -178,24 +185,21 @@ def build_during_call_blocks(call_sid: str, cnam_name: str, summary: str, tasks:
             "tasks": plan_tasks
         },
         {
-            "type": "input",
-            "block_id": f"input_block_{call_sid}",
-            "dispatch_action": True,
-            "element": {
-                "type": "plain_text_input",
-                "action_id": "plain_text_input-action"
-            },
-            "label": {
-                "type": "plain_text",
-                "text": "Give me a hint",
-                "emoji": True
-            },
-            "optional": False
+            "type": "actions",
+            "block_id": f"hint_actions_{call_sid}",
+            "elements": [
+                {
+                    "type": "button",
+                    "action_id": "open_hint_modal",
+                    "text": {"type": "plain_text", "text": "Give me a hint", "emoji": True},
+                    "value": call_sid
+                }
+            ]
         }
     ]
     return blocks
 
-def build_after_call_blocks(call_sid: str, cnam_name: str, duration_str: str, summary: str, tasks: list, sources: list = None, caller_number: str = None, caller_location: str = None, call_cost: str = "", ai_cost: str = "") -> list[dict]:
+def build_after_call_blocks(call_sid: str, cnam_name: str, duration_str: str, summary: str, tasks: list, sources: list = None, caller_number: str = None, caller_location: str = None, call_cost: str = "", ai_cost: str = "", call_info: dict = None) -> list[dict]:
     """
     Builds Slack Block Kit payload matching after-call-example.json layout:
     1. Card block with title (CNAM name only), subtitle (formatted phone & location), and mobile icon
@@ -263,12 +267,23 @@ def build_after_call_blocks(call_sid: str, cnam_name: str, duration_str: str, su
 
 
     try:
-        c_val = float(call_cost.replace("$", "")) if "$" in call_cost else 0.000
-        a_val = float(ai_cost.replace("$", "")) if "$" in ai_cost else 0.000
+        c_val = float(re.sub(r"[^0-9.]", "", call_cost)) if call_cost else 0.0
+        a_val = float(re.sub(r"[^0-9.]", "", ai_cost)) if ai_cost else 0.0
         total_val = c_val + 0.0100 + a_val
         total_cost_str = f"${total_val:.4f}"
     except Exception:
         total_cost_str = "$0.00"
+
+    call_info_rows = []
+    if call_info:
+        call_info_rows = [
+            build_rich_text_object(f"Call ID: {call_info.get('call_sid', '')}"),
+            build_rich_text_object(f"Contact ID: {call_info.get('contact_id') or 'not recognized'}"),
+            build_rich_text_object(f"Pre-call status: {call_info.get('member_status', '')}"),
+        ]
+        membership = (call_info.get("membership") or "").strip()
+        if membership:
+            call_info_rows.append(build_rich_text_object(f"Membership at call start: {membership[:400]}"))
 
     details_container = {
         "type": "container",
@@ -280,6 +295,18 @@ def build_after_call_blocks(call_sid: str, cnam_name: str, duration_str: str, su
         "is_collapsible": True,
         "default_collapsed": True,
         "child_blocks": [
+            {
+                "type": "header",
+                "text": {
+                    "type": "plain_text",
+                    "text": "Call Info",
+                    "emoji": True
+                }
+            },
+            {
+                "type": "table",
+                "rows": call_info_rows or [[build_rich_text_object("No pre-call info recorded.")]]
+            },
             {
                 "type": "header",
                 "text": {
@@ -312,7 +339,7 @@ def build_after_call_blocks(call_sid: str, cnam_name: str, duration_str: str, su
     return blocks
 
 
-async def start_live_call_slack_session(call_sid: str, cnam_name: str, caller_number: str, crm_url: str = None, context=None, speech_tracker=None, caller_location: str = None) -> str:
+async def start_live_call_slack_session(call_sid: str, cnam_name: str, caller_number: str, crm_url: str = None, context=None, speech_tracker=None, caller_location: str = None, call_info: dict = None) -> str:
     """
     Posts the initial 'during call' Slack Block Kit message when a call connects.
     cnam_name MUST contain CNAM name only (never CiviCRM info).
@@ -352,7 +379,8 @@ async def start_live_call_slack_session(call_sid: str, cnam_name: str, caller_nu
                     "summary": "",
                     "tasks": [],
                     "context": context,
-                    "speech_tracker": speech_tracker
+                    "speech_tracker": speech_tracker,
+                    "call_info": call_info or {}
                 }
                 logger.info(f"Started live Slack session for call {call_sid} (ts: {ts})")
                 return ts
@@ -396,6 +424,9 @@ async def update_live_call_slack_session(call_sid: str, cnam_name: str, summary:
     session["last_update"] = now
 
     cnam = session.get("cnam_name") or cnam_name or "Caller"
+    # Persist the effective display name so the after-call card uses it even
+    # when the session started without CNAM (e.g. a contact created mid-call).
+    session["display_name"] = cnam
     c_number = session.get("caller_number") or caller_number
     c_loc = session.get("caller_location") or caller_location
     url = session.get("crm_url") or crm_url
@@ -426,7 +457,7 @@ async def update_live_call_slack_session(call_sid: str, cnam_name: str, summary:
             logger.error(f"Error updating live call Slack message: {e}")
 
 
-async def finalize_live_call_slack_session(payload: dict, tasks: list = None):
+async def finalize_live_call_slack_session(payload: dict, tasks: list = None, ai_cost: str = ""):
     """
     Finalizes the live call message to the after-call layout and uploads the recording MP3 into the main channel.
     """
@@ -443,18 +474,19 @@ async def finalize_live_call_slack_session(payload: dict, tasks: list = None):
     else:
         duration_str = ""
 
-    summary_from_payload = payload.get("Summary", "")
+    summary_from_payload = payload.get("Summary", "").replace("**", "*")
     raw_recording_url = payload.get("RecordingUrl", "")
-
     session = active_slack_sessions.get(call_sid)
     slack_token = os.getenv("SLACK_BOT_TOKEN")
     channel_id = session["channel"] if session else (os.getenv("SLACK_CHANNEL_ID") or os.getenv("RECORDING_SLACK_CHANNEL_ID"))
     thread_ts = session["ts"] if session else None
     
-    cnam_name = (session.get("cnam_name") if session else None) or payload.get("CallerName", "")
+    cnam_name = (session.get("cnam_name") if session else None) or (session.get("display_name") if session else None) or payload.get("CallerName", "")
     crm_url = session.get("crm_url") if session else None
     
-    summary = summary_from_payload or (session.get("summary") if session else "")
+    call_info = (session.get("call_info") if session else None) or {}
+    
+    summary = (summary_from_payload or (session.get("summary") if session else "")).replace("**", "*")
     final_tasks = tasks or (session.get("tasks") if session else []) or []
 
     caller_number = (session.get("caller_number") if session else None) or caller
@@ -478,7 +510,9 @@ async def finalize_live_call_slack_session(payload: dict, tasks: list = None):
         sources=sources,
         caller_number=caller_number,
         caller_location=caller_location,
-        call_cost=call_cost
+        call_cost=call_cost,
+        ai_cost=ai_cost,
+        call_info=call_info
     )
 
     loc_str = f" · ⬢ {caller_location}" if caller_location else ""
@@ -630,6 +664,13 @@ async def finalize_live_call_slack_session(payload: dict, tasks: list = None):
                                         update_data = update_res.json()
                                         if update_data.get("ok"):
                                             logger.info(f"Successfully updated file-share message {file_share_ts} with Block Kit blocks for call {call_sid}")
+                                            # Remember the final post so the recording-summary task can append to it
+                                            after_call_posts[call_sid] = {
+                                                "channel": channel_id,
+                                                "ts": file_share_ts,
+                                                "blocks": blocks,
+                                                "text": f"Call completed with {cnam_name or caller}"
+                                            }
                                         else:
                                             logger.warning(f"chat.update on file-share message failed for call {call_sid}: {update_data}; preserving initial_comment text.")
                                     except Exception as e:
@@ -674,11 +715,12 @@ async def finalize_live_call_slack_session(payload: dict, tasks: list = None):
                             }
                         )
                         logger.info(f"Finalized live Slack message for call {call_sid} (fallback path without audio attachment)")
+                        after_call_posts[call_sid] = {"channel": channel_id, "ts": thread_ts, "blocks": blocks, "text": f"Call completed with {cnam_name or caller}"}
                     except Exception as e:
                         logger.error(f"Error finalizing live Slack message in fallback: {e}")
                 else:
                     try:
-                        await client.post(
+                        new_post = await client.post(
                             "https://slack.com/api/chat.postMessage",
                             headers=headers,
                             json={
@@ -687,6 +729,9 @@ async def finalize_live_call_slack_session(payload: dict, tasks: list = None):
                                 "text": f"Call completed with {cnam_name or caller}"
                             }
                         )
+                        new_post_data = new_post.json() if new_post.status_code == 200 else {}
+                        if new_post_data.get("ok"):
+                            after_call_posts[call_sid] = {"channel": channel_id, "ts": new_post_data.get("ts"), "blocks": blocks, "text": f"Call completed with {cnam_name or caller}"}
                         logger.info(f"Posted new final Slack message for call {call_sid} (fallback path without audio attachment)")
                     except Exception as e:
                         logger.error(f"Error posting final Slack message in fallback: {e}")
@@ -703,6 +748,138 @@ async def finalize_live_call_slack_session(payload: dict, tasks: list = None):
             except Exception as e:
                 logger.error(f"Webhook fallback failed: {e}")
     active_slack_sessions.pop(call_sid, None)
+
+
+async def summarize_recording_and_post(call_sid: str, authed_recording_url: str):
+    """Background task: download the full Twilio recording, have Gemini summarize
+    the ENTIRE call (including any transferred human-to-human portion, which the
+    in-call text transcript never covers), and post the summary into the call's
+    Slack thread as a follow-up under the after-call message."""
+    session = active_slack_sessions.get(call_sid)
+    slack_token = os.getenv("SLACK_BOT_TOKEN")
+    channel_id = session["channel"] if session else (os.getenv("SLACK_CHANNEL_ID") or os.getenv("RECORDING_SLACK_CHANNEL_ID"))
+    thread_ts = session["ts"] if session else None
+    cnam = (session.get("cnam_name") if session else None) or "Caller"
+
+    if not slack_token or not channel_id:
+        logger.warning(f"No Slack token/channel for call {call_sid}; skipping recording summary.")
+        return
+
+    api_key = os.getenv("GOOGLE_API_KEY")
+    if not api_key:
+        logger.warning(f"GOOGLE_API_KEY not set; skipping recording summary for call {call_sid}.")
+        return
+
+    # Download the recording (Twilio may briefly 404 right after the status
+    # callback fires, so retry).
+    audio_bytes = None
+    account_sid = os.getenv("TWILIO_ACCOUNT_SID")
+    auth_token = os.getenv("TWILIO_AUTH_TOKEN")
+    auth = (account_sid, auth_token) if (account_sid and auth_token) else None
+
+    async with httpx.AsyncClient(timeout=60.0) as client:
+        for attempt in range(1, 4):
+            try:
+                clean_url = authed_recording_url
+                if "@" in clean_url:
+                    clean_url = "https://" + clean_url.split("@", 1)[1]
+                if not clean_url.endswith(".mp3"):
+                    clean_url += ".mp3"
+                res = await client.get(clean_url, auth=auth, follow_redirects=False)
+                if res.status_code in (301, 302, 303, 307, 308):
+                    redirect_url = res.headers.get("Location") or res.headers.get("location")
+                    if redirect_url:
+                        async with httpx.AsyncClient(timeout=60.0) as s3_client:
+                            s3_res = await s3_client.get(redirect_url, follow_redirects=True)
+                            if s3_res.status_code == 200:
+                                audio_bytes = s3_res.content
+                    if not audio_bytes:
+                        raise RuntimeError(f"redirect ended in HTTP {s3_res.status_code if redirect_url else 'no location'}")
+                elif res.status_code == 200:
+                    audio_bytes = res.content
+                else:
+                    raise RuntimeError(f"HTTP {res.status_code}")
+                if audio_bytes:
+                    logger.info(f"Downloaded recording for call {call_sid} on attempt {attempt} ({len(audio_bytes)} bytes)")
+                    break
+            except Exception as e:
+                logger.warning(f"Recording download attempt {attempt} for call {call_sid} failed: {e}")
+            if attempt < 3:
+                await asyncio.sleep(10.0)
+
+    if not audio_bytes:
+        logger.error(f"Could not download recording for call {call_sid}; skipping recording summary.")
+        return
+
+    # Summarize the full call from the audio via Gemini
+    summary_text = ""
+    try:
+        b64 = base64.b64encode(audio_bytes).decode("ascii")
+        prompt = (
+            "You are summarizing a complete phone call recording for the 10BitWorks makerspace team. "
+            "The call begins with an automated AI phone receptionist and MAY include a transferred "
+            "portion where the caller then speaks directly with a staff member or their voicemail - "
+            "include everything that happens after any transfer as well. Summarize: who called and why, "
+            "what the AI receptionist told them, whether the call was transferred and to whom, what was "
+            "discussed in the transferred portion, and any outcomes or follow-ups. 3-6 sentences, plain text."
+        )
+        async with httpx.AsyncClient(timeout=120.0) as client:
+            res = await client.post(
+                f"https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-lite-latest:generateContent?key={api_key}",
+                json={"contents": [{"parts": [
+                    {"text": prompt},
+                    {"inline_data": {"mime_type": "audio/mpeg", "data": b64}},
+                ]}]},
+            )
+            res.raise_for_status()
+            data = res.json()
+            summary_text = (data.get("candidates", [{}])[0].get("content", {}).get("parts", [{}])[0].get("text") or "").strip()
+    except Exception as e:
+        logger.error(f"Gemini audio summarization failed for call {call_sid}: {e}")
+
+    if not summary_text:
+        logger.warning(f"No recording summary produced for call {call_sid}.")
+        return
+    # Gemini emits markdown bold; Slack mrkdwn uses single asterisks
+    summary_text = summary_text.replace("**", "*")
+
+    # Append the summary into the main after-call post (chat.update) when we
+    # know it; otherwise post standalone to the channel.
+    state = after_call_posts.pop(call_sid, None)
+    summary_block = {
+        "type": "section",
+        "text": {"type": "mrkdwn", "text": summary_text},
+    }
+    try:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            headers = {"Authorization": f"Bearer {slack_token}"}
+            if state and state.get("ts"):
+                body = {
+                    "channel": state["channel"],
+                    "ts": state["ts"],
+                    "blocks": state["blocks"] + [summary_block],
+                    "text": (state.get("text") or "") + "\n\n" + summary_text,
+                }
+                res = await client.post("https://slack.com/api/chat.update", headers=headers, json=body)
+                data = res.json()
+                if data.get("ok"):
+                    logger.info(f"Appended recording summary to main post for call {call_sid}")
+                    return
+                logger.error(f"chat.update for recording summary failed: {data}; posting standalone.")
+
+            body = {
+                "channel": channel_id,
+                "blocks": [summary_block],
+                "text": summary_text,
+            }
+            res = await client.post("https://slack.com/api/chat.postMessage", headers=headers, json=body)
+            data = res.json()
+            if data.get("ok"):
+                logger.info(f"Posted recording summary to Slack for call {call_sid}")
+            else:
+                logger.error(f"Slack chat.postMessage failed for recording summary: {data}")
+    except Exception as e:
+        logger.error(f"Error posting recording summary to Slack for call {call_sid}: {e}")
 
 
 def send_slack_knowledge_gap_notification(observation: str, logger_instance=None):
