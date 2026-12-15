@@ -227,7 +227,7 @@ def build_during_call_blocks(call_sid: str, display_name: str, summary: str, tas
             {
                 "type": "button",
                 "action_id": "transfer_to_me",
-                "text": {"type": "plain_text", "text": "Transfer to me", "emoji": True},
+                "text": {"type": "plain_text", "text": "Transfer Call", "emoji": True},
                 "value": call_sid
             },
             {
