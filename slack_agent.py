@@ -274,16 +274,30 @@ def build_after_call_blocks(call_sid: str, cnam_name: str, duration_str: str, su
     except Exception:
         total_cost_str = "$0.00"
 
-    call_info_rows = []
+    call_info_section = []
     if call_info:
-        call_info_rows = [
-            build_rich_text_object(f"Call ID: {call_info.get('call_sid', '')}"),
-            build_rich_text_object(f"Contact ID: {call_info.get('contact_id') or 'not recognized'}"),
-            build_rich_text_object(f"Pre-call status: {call_info.get('member_status', '')}"),
+        info_lines = [
+            f"• *Call ID:* `{call_info.get('call_sid', '')}`",
+            f"• *Contact ID:* {call_info.get('contact_id') or 'not recognized'}",
+            f"• *Pre-call status:* {call_info.get('member_status', '')}",
         ]
-        membership = (call_info.get("membership") or "").strip()
+        membership = (call_info.get("membership") or "").replace("**", "*").strip()
         if membership:
-            call_info_rows.append(build_rich_text_object(f"Membership at call start: {membership[:400]}"))
+            info_lines.append(f"• *Membership at call start:* {membership[:400]}")
+        call_info_section = [
+            {
+                "type": "header",
+                "text": {
+                    "type": "plain_text",
+                    "text": "Call Info",
+                    "emoji": True
+                }
+            },
+            {
+                "type": "section",
+                "text": {"type": "mrkdwn", "text": "\n".join(info_lines)}
+            },
+        ]
 
     details_container = {
         "type": "container",
@@ -294,19 +308,7 @@ def build_after_call_blocks(call_sid: str, cnam_name: str, duration_str: str, su
         },
         "is_collapsible": True,
         "default_collapsed": True,
-        "child_blocks": [
-            {
-                "type": "header",
-                "text": {
-                    "type": "plain_text",
-                    "text": "Call Info",
-                    "emoji": True
-                }
-            },
-            {
-                "type": "table",
-                "rows": call_info_rows or [[build_rich_text_object("No pre-call info recorded.")]]
-            },
+        "child_blocks": call_info_section + [
             {
                 "type": "header",
                 "text": {

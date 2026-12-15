@@ -1,5 +1,6 @@
 import os
 import sys
+import re
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from pathlib import Path
@@ -980,10 +981,14 @@ async def websocket_endpoint(websocket: WebSocket):
             return
         message = message[:1500]
         from_number = call_data.get("body", {}).get("destination_number", "")
-        to_number = caller_number
-        if not to_number or to_number == "Unknown Caller" or not from_number:
-            call_logger.info(f"SMS request rejected: missing caller or destination number (to={to_number}, from={from_number}).")
-            await params.result_callback({"status": "error", "message": "I don't have a valid phone number to send the text to right now."})
+        # Strict E164 validation: blocked caller ID arrives as "anonymous" /
+        # "Unknown Caller", which Twilio rejects with 21211.
+        digits = re.sub(r"[^0-9]", "", caller_number or "")
+        to_number = "+" + digits if len(digits) >= 11 else ""
+        if not to_number or not from_number:
+            call_logger.info(f"SMS request rejected: caller number not usable (raw caller_number='{caller_number}', from={from_number}).")
+            speech_tracker.add_task_detail("SMS skipped: no valid caller number.")
+            await params.result_callback({"status": "error", "message": "I can't text this line right now - the caller's number isn't available. Apologize briefly and offer to keep helping."})
             return
         speech_tracker.add_task_detail(f"Sent an SMS to the caller ({len(message)} chars).")
         try:
