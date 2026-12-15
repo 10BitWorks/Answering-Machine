@@ -240,7 +240,7 @@ def build_during_call_blocks(call_sid: str, display_name: str, summary: str, tas
 
     return [container, task_card, input_block, actions_block]
 
-def build_after_call_blocks(call_sid: str, cnam_name: str, duration_str: str, summary: str, tasks: list, sources: list = None, caller_number: str = None, caller_location: str = None, call_cost: str = "", ai_cost: str = "", call_info: dict = None, activity_log: list = None) -> list[dict]:
+def build_after_call_blocks(call_sid: str, cnam_name: str, duration_str: str, summary: str, tasks: list, sources: list = None, caller_number: str = None, caller_location: str = None, call_cost: str = "", ai_cost: str = "", call_info: dict = None, activity_log: list = None, tokens: tuple = None) -> list[dict]:
     """
     Builds Slack Block Kit payload matching after-call-example.json layout:
     1. Top container (header divider style) with native summary, secondary (recording) summary, and token context
