@@ -199,7 +199,7 @@ def build_during_call_blocks(call_sid: str, cnam_name: str, summary: str, tasks:
     ]
     return blocks
 
-def build_after_call_blocks(call_sid: str, cnam_name: str, duration_str: str, summary: str, tasks: list, sources: list = None, caller_number: str = None, caller_location: str = None, call_cost: str = "", ai_cost: str = "") -> list[dict]:
+def build_after_call_blocks(call_sid: str, cnam_name: str, duration_str: str, summary: str, tasks: list, sources: list = None, caller_number: str = None, caller_location: str = None, call_cost: str = "", ai_cost: str = "", call_info: dict = None) -> list[dict]:
     """
     Builds Slack Block Kit payload matching after-call-example.json layout:
     1. Card block with title (CNAM name only), subtitle (formatted phone & location), and mobile icon
@@ -274,6 +274,17 @@ def build_after_call_blocks(call_sid: str, cnam_name: str, duration_str: str, su
     except Exception:
         total_cost_str = "$0.00"
 
+    call_info_rows = []
+    if call_info:
+        call_info_rows = [
+            build_rich_text_object(f"Call ID: {call_info.get('call_sid', '')}"),
+            build_rich_text_object(f"Contact ID: {call_info.get('contact_id') or 'not recognized'}"),
+            build_rich_text_object(f"Pre-call status: {call_info.get('member_status', '')}"),
+        ]
+        membership = (call_info.get("membership") or "").strip()
+        if membership:
+            call_info_rows.append(build_rich_text_object(f"Membership at call start: {membership[:400]}"))
+
     details_container = {
         "type": "container",
         "block_id": "bkb_container_collapsible",
@@ -284,6 +295,18 @@ def build_after_call_blocks(call_sid: str, cnam_name: str, duration_str: str, su
         "is_collapsible": True,
         "default_collapsed": True,
         "child_blocks": [
+            {
+                "type": "header",
+                "text": {
+                    "type": "plain_text",
+                    "text": "Call Info",
+                    "emoji": True
+                }
+            },
+            {
+                "type": "table",
+                "rows": call_info_rows or [[build_rich_text_object("No pre-call info recorded.")]]
+            },
             {
                 "type": "header",
                 "text": {
@@ -316,7 +339,7 @@ def build_after_call_blocks(call_sid: str, cnam_name: str, duration_str: str, su
     return blocks
 
 
-async def start_live_call_slack_session(call_sid: str, cnam_name: str, caller_number: str, crm_url: str = None, context=None, speech_tracker=None, caller_location: str = None) -> str:
+async def start_live_call_slack_session(call_sid: str, cnam_name: str, caller_number: str, crm_url: str = None, context=None, speech_tracker=None, caller_location: str = None, call_info: dict = None) -> str:
     """
     Posts the initial 'during call' Slack Block Kit message when a call connects.
     cnam_name MUST contain CNAM name only (never CiviCRM info).
@@ -356,7 +379,8 @@ async def start_live_call_slack_session(call_sid: str, cnam_name: str, caller_nu
                     "summary": "",
                     "tasks": [],
                     "context": context,
-                    "speech_tracker": speech_tracker
+                    "speech_tracker": speech_tracker,
+                    "call_info": call_info or {}
                 }
                 logger.info(f"Started live Slack session for call {call_sid} (ts: {ts})")
                 return ts
@@ -460,6 +484,8 @@ async def finalize_live_call_slack_session(payload: dict, tasks: list = None, ai
     cnam_name = (session.get("cnam_name") if session else None) or (session.get("display_name") if session else None) or payload.get("CallerName", "")
     crm_url = session.get("crm_url") if session else None
     
+    call_info = (session.get("call_info") if session else None) or {}
+    
     summary = (summary_from_payload or (session.get("summary") if session else "")).replace("**", "*")
     final_tasks = tasks or (session.get("tasks") if session else []) or []
 
@@ -485,7 +511,8 @@ async def finalize_live_call_slack_session(payload: dict, tasks: list = None, ai
         caller_number=caller_number,
         caller_location=caller_location,
         call_cost=call_cost,
-        ai_cost=ai_cost
+        ai_cost=ai_cost,
+        call_info=call_info
     )
 
     loc_str = f" · ⬢ {caller_location}" if caller_location else ""

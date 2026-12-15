@@ -66,7 +66,11 @@ app = FastAPI()
 @app.middleware("http")
 async def block_non_twilio_traffic(request: Request, call_next):
     user_agent = request.headers.get("user-agent", "")
-    if request.url.path not in ["/ws", "/health"] and "TwilioProxy" not in user_agent:
+    allowed_paths = ["/ws", "/health"]
+    # First-party consumers: Twilio (voice webhooks) and Slack (interactivity,
+    # which carries the hint-steering modal traffic). Everything else 404s.
+    allowed_agents = ("TwilioProxy", "Slackbot")
+    if request.url.path not in allowed_paths and not any(a in user_agent for a in allowed_agents):
         return Response(status_code=404)
     return await call_next(request)
 
@@ -1323,6 +1327,8 @@ async def websocket_endpoint(websocket: WebSocket):
         contact_info = await civicrm_lookup.lookup_contact_by_phone(caller_number)
         
         detail_block = ""
+        member_status_header = ""
+        membership_str = ""
         if caller_name:
             detail_block = f"CURRENT CALLER INFO: Unrecognized caller identified via CNAM (Caller ID) as {caller_name}. When creating a contact with create_my_contact_record, if the caller's spoken name phonetically matches the CNAM spelling (e.g. sound-alikes or homophones), prefer and use the exact spelling from CNAM. Ask for spelling clarification if the spoken name given does not sound like {caller_name}. Do NOT create a contact if the caller indicates they are already an existing member/contact - tell them they need to update their number on file."
             greeting = f"'You've reached the Answering Machine for 10BitWorks -- San Antonio's largest member-supported makerspace! It looks like this is your first time calling -- before I help you, may I have your first AND last name?'"
@@ -1373,6 +1379,15 @@ async def websocket_endpoint(websocket: WebSocket):
             detail_block = f"CURRENT CALLER INFO: Recognized Contact (ID: {caller_contact_id}) - Status: {member_status_header}.\n\n{names_str}\n\n{membership_str}\n\n{contact_details}\n\n{relationships}\n\n{activities}"
             greeting = f"'10BitWorks Answering Machine here -- what's cooking, {greet_name}?'"
 
+        # Pre-call info for the Slack "Call Details" expander
+        call_info = {
+            "call_sid": call_sid,
+            "contact_id": caller_contact_id,
+            "display_name": caller_display_name,
+            "member_status": member_status_header or ("Unrecognized caller (CNAM: %s)" % caller_name if caller_name else "Unrecognized caller"),
+            "membership": membership_str,
+        }
+
         # Start live Slack tracking session with CNAM data only for top Card block
         asyncio.create_task(start_live_call_slack_session(
             call_sid,
@@ -1381,7 +1396,8 @@ async def websocket_endpoint(websocket: WebSocket):
             crm_url,
             context=context,
             speech_tracker=speech_tracker,
-            caller_location=caller_location
+            caller_location=caller_location,
+            call_info=call_info
         ))
 
 
