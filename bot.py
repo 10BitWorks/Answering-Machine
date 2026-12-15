@@ -1444,7 +1444,7 @@ async def websocket_endpoint(websocket: WebSocket):
             
             member_status_header = "ACTIVE MEMBER" if is_active_member else "INACTIVE/NON-MEMBER"
             detail_block = f"CURRENT CALLER INFO: Recognized Contact (ID: {caller_contact_id}) - Status: {member_status_header}.\n\n{names_str}\n\n{membership_str}\n\n{contact_details}\n\n{relationships}\n\n{activities}"
-            greeting = f"'10BitWorks Answering Machine here -- what's cooking, {greet_name}?'"
+            greeting = f"'Ten-Bit-Works Answering Machine here -- what's cooking, {greet_name}?'"
 
         # Pre-call info for the Slack "Call Details" expander
         call_info = {
