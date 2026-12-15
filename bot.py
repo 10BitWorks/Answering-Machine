@@ -315,7 +315,26 @@ async def recording_callback(request: Request):
         tasks = tracker.tasks
     metrics_logger = call_metrics_loggers.pop(call_sid, None)
     ai_cost = metrics_logger.ai_cost_estimate() if metrics_logger else ""
-    await finalize_live_call_slack_session(payload, tasks, ai_cost=ai_cost)
+    tokens = (
+        metrics_logger.prompt_tokens,
+        metrics_logger.completion_tokens,
+        metrics_logger.input_audio_tokens,
+        metrics_logger.output_audio_tokens,
+    ) if metrics_logger else None
+    await finalize_live_call_slack_session(payload, tasks, ai_cost=ai_cost, tokens=tokens)
+
+    # Follow-up: feed the full recording (including any transferred portion) to
+    # Gemini for a whole-call summary, posted into the Slack thread. Runs in the
+    # background so Twilio's webhook gets its 204 immediately.
+    if payload.get("RecordingUrl"):
+        caller_name_for_summary = active_calls.get(call_sid, {}).get("display_name")
+        asyncio.create_task(summarize_recording_and_post(
+            call_sid,
+            payload["RecordingUrl"],
+            caller_name=caller_name_for_summary,
+            activity_log=(tracker.activity_log if tracker else []),
+        ))
+    return Response(status_code=204)
 
     # Follow-up: feed the full recording (including any transferred portion) to
     # Gemini for a whole-call summary, posted into the Slack thread. Runs in the
@@ -343,74 +362,114 @@ async def slack_interactivity(request: Request):
     if payload_type == "block_actions":
         actions = payload_data.get("actions", [])
         for action in actions:
-            if action.get("action_id") == "open_hint_modal":
-                # Open a modal: input blocks are only allowed in modals, which is
-                # why the old inline message input never worked.
-                call_sid = action.get("value") or ""
-                trigger_id = payload_data.get("trigger_id")
-                slack_token = os.getenv("SLACK_BOT_TOKEN")
-                if not (call_sid and trigger_id and slack_token):
-                    logger.warning(f"open_hint_modal missing call_sid/trigger_id for call {call_sid}")
-                    continue
-                view = {
-                    "type": "modal",
-                    "callback_id": "call_hint_modal",
-                    "title": {"type": "plain_text", "text": "Steer the bot"},
-                    "private_metadata": call_sid,
-                    "submit": {"type": "plain_text", "text": "Send hint"},
-                    "blocks": [
-                        {
-                            "type": "input",
-                            "block_id": "hint_input_block",
-                            "element": {"type": "plain_text_input", "action_id": "hint_input_action", "multiline": True},
-                            "label": {"type": "plain_text", "text": "Hint for the bot"},
-                        }
-                    ],
-                }
-                async def _open_hint_modal():
-                    try:
-                        async with httpx.AsyncClient(timeout=10.0) as client:
-                            await client.post(
-                                "https://slack.com/api/views.open",
-                                headers={"Authorization": f"Bearer {slack_token}"},
-                                json={"trigger_id": trigger_id, "view": view},
+            action_id = action.get("action_id", "")
+
+            # Steering: the inline text field on the live call card
+            if action_id == "plain_text_input-action":
+                hint_text = (action.get("value") or "").strip()
+                container = payload_data.get("container", {})
+                message_ts = container.get("message_ts", "")
+                channel_id = container.get("channel_id", "")
+                session = get_slack_session_by_ts(message_ts) or get_slack_session_by_channel(channel_id)
+                call_sid = session.get("call_sid") if session else None
+                logger.info(f"Received operator steering hint for call {call_sid}: {hint_text}")
+                entry = active_calls.get(call_sid, {})
+                llm = entry.get("llm")
+                if hint_text and llm:
+                    async def _inject_hint_async():
+                        try:
+                            if session and session.get("speech_tracker"):
+                                session["speech_tracker"].add_task_detail(f"Operator hint: {hint_text}")
+                            # run_llm=True completes the turn so the bot acts on
+                            # the hint now (same aggregator round trip as other
+                            # injections).
+                            await llm.process_frame(
+                                LLMMessagesAppendFrame(
+                                    [{"role": "developer", "content": f"INSTRUCTION FROM OPERATOR: {hint_text}"}],
+                                    run_llm=True,
+                                ),
+                                FrameDirection.DOWNSTREAM,
                             )
-                    except Exception as e:
-                        logger.error(f"Failed to open hint modal: {e}")
-                asyncio.create_task(_open_hint_modal())
-                
-    elif payload_type == "view_submission":
-        view = payload_data.get("view", {})
-        if view.get("callback_id") == "call_hint_modal":
-            call_sid = view.get("private_metadata", "")
-            hint_text = ""
-            for block_vals in view.get("state", {}).get("values", {}).values():
-                for action_vals in block_vals.values():
-                    hint_text = (action_vals.get("value") or "").strip()
-            logger.info(f"Received operator steering hint for call {call_sid}: {hint_text}")
-            
-            entry = active_calls.get(call_sid, {})
-            llm = entry.get("llm")
-            session = get_slack_session_by_call(call_sid)
-            if hint_text and llm:
-                async def _inject_hint_async():
-                    try:
-                        if session and session.get("speech_tracker"):
-                            session["speech_tracker"].add_task_detail(f"Operator hint: {hint_text}")
-                        # run_llm=True completes the turn so the bot speaks the
-                        # hint now (same aggregator round trip as other injections)
-                        await llm.process_frame(
-                            LLMMessagesAppendFrame(
-                                [{"role": "developer", "content": f"INSTRUCTION FROM OPERATOR: {hint_text}"}],
-                                run_llm=True,
-                            ),
-                            FrameDirection.DOWNSTREAM,
-                        )
-                        logger.info(f"Injected operator hint into call {call_sid}")
-                    except Exception as e:
-                        logger.error(f"Failed to inject operator hint for call {call_sid}: {e}")
-                asyncio.create_task(_inject_hint_async())
-                
+                            logger.info(f"Injected operator hint into call {call_sid}")
+                        except Exception as e:
+                            logger.error(f"Failed to inject operator hint for call {call_sid}: {e}")
+                    asyncio.create_task(_inject_hint_async())
+
+            # "Transfer to me" button: look up the operator by their Slack name
+            # and inject a transfer instruction for the bot to execute.
+            elif action_id == "transfer_to_me":
+                call_sid = action.get("value") or ""
+                operator_user_id = payload_data.get("user", {}).get("id", "")
+                logger.info(f"Transfer-to-me requested for call {call_sid} by Slack user {operator_user_id}")
+                entry = active_calls.get(call_sid, {})
+                llm = entry.get("llm")
+                if llm and operator_user_id:
+                    async def _inject_transfer_me():
+                        operator_name = ""
+                        try:
+                            slack_token = os.getenv("SLACK_BOT_TOKEN")
+                            async with httpx.AsyncClient(timeout=10.0) as client:
+                                res = await client.get(
+                                    "https://slack.com/api/users.info",
+                                    headers={"Authorization": f"Bearer {slack_token}"},
+                                    params={"user": operator_user_id},
+                                )
+                                udata = res.json()
+                                profile = udata.get("user", {}).get("profile", {})
+                                operator_name = profile.get("real_name") or profile.get("display_name") or ""
+                        except Exception as e:
+                            logger.warning(f"Could not resolve Slack operator name: {e}")
+                        hint = f"The operator asked you to transfer this call to them ({operator_name or 'the operator'}) - use lookup_contact to find their phone number, confirm with the caller, then transfer."
+                        try:
+                            await llm.process_frame(
+                                LLMMessagesAppendFrame(
+                                    [{"role": "developer", "content": f"INSTRUCTION FROM OPERATOR: {hint}"}],
+                                    run_llm=True,
+                                ),
+                                FrameDirection.DOWNSTREAM,
+                            )
+                            logger.info(f"Injected transfer-to-me instruction into call {call_sid}")
+                        except Exception as e:
+                            logger.error(f"Failed to inject transfer-to-me for call {call_sid}: {e}")
+                    asyncio.create_task(_inject_transfer_me())
+
+            # Users select: transfer to the selected Slack member (by their name)
+            elif action_id == "transfer_to_user_select":
+                call_sid = action.get("block_id", "").replace("transfer_actions_", "") or ""
+                selected_user_id = action.get("selected_user") or ""
+                logger.info(f"Transfer-to-user requested for call {call_sid}: {selected_user_id}")
+                entry = active_calls.get(call_sid, {})
+                llm = entry.get("llm")
+                if llm and selected_user_id:
+                    async def _inject_transfer_user():
+                        user_name = ""
+                        try:
+                            slack_token = os.getenv("SLACK_BOT_TOKEN")
+                            async with httpx.AsyncClient(timeout=10.0) as client:
+                                res = await client.get(
+                                    "https://slack.com/api/users.info",
+                                    headers={"Authorization": f"Bearer {slack_token}"},
+                                    params={"user": selected_user_id},
+                                )
+                                udata = res.json()
+                                profile = udata.get("user", {}).get("profile", {})
+                                user_name = profile.get("real_name") or profile.get("display_name") or ""
+                        except Exception as e:
+                            logger.warning(f"Could not resolve Slack user name: {e}")
+                        hint = f"The operator selected a Slack member ({user_name or selected_user_id}) to receive this call - use lookup_contact to find their phone number, confirm with the caller, then transfer. If no CiviCRM contact matches, tell the caller you couldn't find that person."
+                        try:
+                            await llm.process_frame(
+                                LLMMessagesAppendFrame(
+                                    [{"role": "developer", "content": f"INSTRUCTION FROM OPERATOR: {hint}"}],
+                                    run_llm=True,
+                                ),
+                                FrameDirection.DOWNSTREAM,
+                            )
+                            logger.info(f"Injected transfer-to-user instruction into call {call_sid}")
+                        except Exception as e:
+                            logger.error(f"Failed to inject transfer-to-user for call {call_sid}: {e}")
+                    asyncio.create_task(_inject_transfer_user())
+
     return Response(status_code=200)
 
 
@@ -680,7 +739,7 @@ async def websocket_endpoint(websocket: WebSocket):
     def on_turn_update(tasks):
         call_turn_tasks[call_sid] = tasks
         current_sum = call_summaries.get(call_sid, "")
-        asyncio.create_task(update_live_call_slack_session(call_sid, caller_display_name, current_sum, tasks, crm_url))
+        asyncio.create_task(update_live_call_slack_session(call_sid, caller_display_name, current_sum, tasks, crm_url, tokens=(metrics_logger.prompt_tokens, metrics_logger.completion_tokens, metrics_logger.input_audio_tokens, metrics_logger.output_audio_tokens)))
 
     speech_tracker = SpeechTracker(call_history, on_turn_update=on_turn_update, call_logger=call_logger)
     metrics_logger = MetricsLogger(call_logger=call_logger)
@@ -966,6 +1025,8 @@ async def websocket_endpoint(websocket: WebSocket):
             if first or last:
                 caller_display_name = f"{first} {last}".strip().title()
             crm_url = f"https://10bitworks.org/wp-admin/admin.php?page=CiviCRM&q=civicrm%2Fcontact%2Fview&reset=1&cid={caller_contact_id}"
+            if call_sid in active_calls:
+                active_calls[call_sid]["display_name"] = caller_display_name
             speech_tracker.add_task_detail(f"Created a CiviCRM contact record for {name_str}.")
             call_logger.info(f"Sending tool result to Gemini Live for function={params.function_name}, tool_result_message=" + str({"status": "success", "message": result_data["message"]}))
             await params.result_callback({"status": "success", "message": result_data["message"]})
@@ -1379,6 +1440,7 @@ async def websocket_endpoint(websocket: WebSocket):
                 names_str += f"\nNickname: {nick_name}"
             if first_name and first_name != display_name and first_name != nick_name:
                 names_str += f"\nFirst Name: {first_name}"
+            active_calls[call_sid]["display_name"] = display_name
             
             member_status_header = "ACTIVE MEMBER" if is_active_member else "INACTIVE/NON-MEMBER"
             detail_block = f"CURRENT CALLER INFO: Recognized Contact (ID: {caller_contact_id}) - Status: {member_status_header}.\n\n{names_str}\n\n{membership_str}\n\n{contact_details}\n\n{relationships}\n\n{activities}"
