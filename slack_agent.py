@@ -40,6 +40,11 @@ def get_slack_session_by_channel(channel: str) -> dict:
         return matching[0]
     return None
 
+
+def get_slack_session_by_call(call_sid: str) -> dict:
+    """Look up the live Slack session by Twilio call SID."""
+    return active_slack_sessions.get(call_sid)
+
 def build_rich_text_object(text: str) -> dict:
     """Helper to wrap string text into Slack rich_text block element."""
     val = text.strip() if (text and isinstance(text, str) and text.strip()) else "-"
@@ -180,19 +185,16 @@ def build_during_call_blocks(call_sid: str, cnam_name: str, summary: str, tasks:
             "tasks": plan_tasks
         },
         {
-            "type": "input",
-            "block_id": f"input_block_{call_sid}",
-            "dispatch_action": True,
-            "element": {
-                "type": "plain_text_input",
-                "action_id": "plain_text_input-action"
-            },
-            "label": {
-                "type": "plain_text",
-                "text": "Give me a hint",
-                "emoji": True
-            },
-            "optional": False
+            "type": "actions",
+            "block_id": f"hint_actions_{call_sid}",
+            "elements": [
+                {
+                    "type": "button",
+                    "action_id": "open_hint_modal",
+                    "text": {"type": "plain_text", "text": "Give me a hint", "emoji": True},
+                    "value": call_sid
+                }
+            ]
         }
     ]
     return blocks
@@ -819,7 +821,7 @@ async def summarize_recording_and_post(call_sid: str, authed_recording_url: str)
     state = after_call_posts.pop(call_sid, None)
     summary_block = {
         "type": "section",
-        "text": {"type": "mrkdwn", "text": f"📼 *Full-call summary (from the recording, including any transferred portion)*\n{summary_text}"},
+        "text": {"type": "mrkdwn", "text": summary_text},
     }
     try:
         async with httpx.AsyncClient(timeout=30.0) as client:
@@ -841,7 +843,7 @@ async def summarize_recording_and_post(call_sid: str, authed_recording_url: str)
             body = {
                 "channel": channel_id,
                 "blocks": [summary_block],
-                "text": f"📼 Full-call summary (from the recording): {summary_text}",
+                "text": summary_text,
             }
             res = await client.post("https://slack.com/api/chat.postMessage", headers=headers, json=body)
             data = res.json()

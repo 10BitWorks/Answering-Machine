@@ -51,7 +51,8 @@ from slack_agent import (
     summarize_recording_and_post,
     send_slack_knowledge_gap_notification,
     get_slack_session_by_ts,
-    get_slack_session_by_channel
+    get_slack_session_by_channel,
+    get_slack_session_by_call
 )
 
 from processors import SpeechTracker, CallerMuter, MetricsLogger
@@ -336,40 +337,75 @@ async def slack_interactivity(request: Request):
     
     if payload_type == "block_actions":
         actions = payload_data.get("actions", [])
-        container = payload_data.get("container", {})
-        message_ts = container.get("message_ts")
-        channel_id = container.get("channel_id")
-        
-        session = get_slack_session_by_ts(message_ts) or get_slack_session_by_channel(channel_id)
-        
         for action in actions:
-            if action.get("action_id") == "plain_text_input-action":
-                hint_text = (action.get("value") or "").strip()
-                if hint_text and session:
-                    context = session.get("context")
-                    speech_tracker = session.get("speech_tracker")
-                    call_sid = session.get("call_sid")
-                    
-                    logger.info(f"Received operator steering hint for call {call_sid}: {hint_text}")
-                    
-                    async def _inject_hint_async():
-                        if speech_tracker:
-                            speech_tracker.add_task_detail(f"Operator hint: {hint_text}")
-                        if context:
-                            if speech_tracker and speech_tracker.is_speaking:
-                                await asyncio.sleep(0.5)
-                            context.add_message({
-                                "role": "developer",
-                                "content": f"INSTRUCTION FROM OPERATOR: {hint_text}"
-                            })
-                            logger.info(f"Injected operator hint into LLM context for call {call_sid}")
-                            
-                            # Force turn sync and Slack update
-                            if speech_tracker and hasattr(context, "messages"):
-                                speech_tracker.sync_from_context(context.messages)
-
-                    asyncio.create_task(_inject_hint_async())
-                        
+            if action.get("action_id") == "open_hint_modal":
+                # Open a modal: input blocks are only allowed in modals, which is
+                # why the old inline message input never worked.
+                call_sid = action.get("value") or ""
+                trigger_id = payload_data.get("trigger_id")
+                slack_token = os.getenv("SLACK_BOT_TOKEN")
+                if not (call_sid and trigger_id and slack_token):
+                    logger.warning(f"open_hint_modal missing call_sid/trigger_id for call {call_sid}")
+                    continue
+                view = {
+                    "type": "modal",
+                    "callback_id": "call_hint_modal",
+                    "title": {"type": "plain_text", "text": "Steer the bot"},
+                    "private_metadata": call_sid,
+                    "submit": {"type": "plain_text", "text": "Send hint"},
+                    "blocks": [
+                        {
+                            "type": "input",
+                            "block_id": "hint_input_block",
+                            "element": {"type": "plain_text_input", "action_id": "hint_input_action", "multiline": True},
+                            "label": {"type": "plain_text", "text": "Hint for the bot"},
+                        }
+                    ],
+                }
+                async def _open_hint_modal():
+                    try:
+                        async with httpx.AsyncClient(timeout=10.0) as client:
+                            await client.post(
+                                "https://slack.com/api/views.open",
+                                headers={"Authorization": f"Bearer {slack_token}"},
+                                json={"trigger_id": trigger_id, "view": view},
+                            )
+                    except Exception as e:
+                        logger.error(f"Failed to open hint modal: {e}")
+                asyncio.create_task(_open_hint_modal())
+                
+    elif payload_type == "view_submission":
+        view = payload_data.get("view", {})
+        if view.get("callback_id") == "call_hint_modal":
+            call_sid = view.get("private_metadata", "")
+            hint_text = ""
+            for block_vals in view.get("state", {}).get("values", {}).values():
+                for action_vals in block_vals.values():
+                    hint_text = (action_vals.get("value") or "").strip()
+            logger.info(f"Received operator steering hint for call {call_sid}: {hint_text}")
+            
+            entry = active_calls.get(call_sid, {})
+            llm = entry.get("llm")
+            session = get_slack_session_by_call(call_sid)
+            if hint_text and llm:
+                async def _inject_hint_async():
+                    try:
+                        if session and session.get("speech_tracker"):
+                            session["speech_tracker"].add_task_detail(f"Operator hint: {hint_text}")
+                        # run_llm=True completes the turn so the bot speaks the
+                        # hint now (same aggregator round trip as other injections)
+                        await llm.process_frame(
+                            LLMMessagesAppendFrame(
+                                [{"role": "developer", "content": f"INSTRUCTION FROM OPERATOR: {hint_text}"}],
+                                run_llm=True,
+                            ),
+                            FrameDirection.DOWNSTREAM,
+                        )
+                        logger.info(f"Injected operator hint into call {call_sid}")
+                    except Exception as e:
+                        logger.error(f"Failed to inject operator hint for call {call_sid}: {e}")
+                asyncio.create_task(_inject_hint_async())
+                
     return Response(status_code=200)
 
 
@@ -578,6 +614,17 @@ async def websocket_endpoint(websocket: WebSocket):
                 required=[]
             ),
             FunctionSchema(
+                name="send_sms",
+                description="Send an SMS text message to the current caller's own phone number. Use it when the caller asks you to text them something (details about a tool, the model number, links, the address). You cannot text anyone else - only the caller on this call. Keep the message short (under 300 characters, plain text). After sending, confirm to the caller that the text is on its way.",
+                properties={
+                    "message": {
+                        "type": "string",
+                        "description": "The content of the text message to send to the caller. Plain text, under 300 characters."
+                    }
+                },
+                required=["message"]
+            ),
+            FunctionSchema(
                 name="update_call_summary",
                 description="Update the running summary of this phone call, to be displayed in the call history. Call this tool after each question, without mentioning that you are doing it. In your summary, include who is calling, what they asked about, what answers were given, and whether their query was fully resolved. If not fully resolved, strongly suggest follow-up.",
                 properties={
@@ -609,6 +656,7 @@ async def websocket_endpoint(websocket: WebSocket):
         tools=tools,
         reconnect_on_error=False
     )
+    active_calls[call_sid]["llm"] = llm
 
     call_turn_tasks[call_sid] = []
     if caller_name:
@@ -788,7 +836,7 @@ async def websocket_endpoint(websocket: WebSocket):
             
         # Send the tool result FIRST so Gemini receives the instruction to announce the transfer
         call_logger.info(f"Sending tool result to Gemini Live for function={args.function_name}, tool_result_message=" + str({"status": "transfer_initiated"}))
-        speech_tracker.add_tool_note(f"Transferred the call to {contact_name}.")
+        speech_tracker.add_task_detail(f"Transferred the call to {contact_name}.")
         await args.result_callback({"status": "transfer_initiated", "instruction": f"You are now transferring the call to {contact_name}. Briefly inform the user that you are connecting them now. CRITICAL: Do NOT call the end_call tool yourself; the system handles the hangup naturally after the transfer."})
         
         # Give Gemini time to process the result and begin generating its announcement
@@ -812,7 +860,7 @@ async def websocket_endpoint(websocket: WebSocket):
                 contact = contacts[0]
                 phones = [p for p in contact.get("phones", []) if p.get("id")]
                 if not phones:
-                    speech_tracker.add_tool_note(f"Contact lookup for '{contact_name}': found {contact['display_name']} but no callable number on file.")
+                    speech_tracker.add_task_detail(f"Contact lookup for '{contact_name}': found {contact['display_name']} but no callable number on file.")
                     await params.result_callback({"status": "error", "message": f"Found {contact['display_name']} in our system, but they don't have a callable phone number on file."})
                     return
                 # One contact may carry several numbers - dial the primary and
@@ -823,7 +871,7 @@ async def websocket_endpoint(websocket: WebSocket):
                 label = phone.get("label") or "phone"
                 extra = f" Their {label} number was dialed ({len(phones)} number(s) on file)." if len(phones) > 1 else ""
                 logger.info(f"Match found for {contact_name}: phone_id={phone['id']} ({label}), {len(phones)} number(s) on file.")
-                speech_tracker.add_tool_note(f"Looked up contact '{contact_name}' - found {contact['display_name']} ({len(phones)} number(s) on file).")
+                speech_tracker.add_task_detail(f"Looked up contact '{contact_name}' - found {contact['display_name']} ({len(phones)} number(s) on file).")
                 await params.result_callback({"status": "success", "phone_id": phone["id"], "display": f"{contact['display_name']} - {label}", "message": f"Found {contact['display_name']}.{extra}"})
                 return
             error_msg = civicrm_lookup.format_disambiguation_message(contacts)
@@ -913,12 +961,45 @@ async def websocket_endpoint(websocket: WebSocket):
             if first or last:
                 caller_display_name = f"{first} {last}".strip().title()
             crm_url = f"https://10bitworks.org/wp-admin/admin.php?page=CiviCRM&q=civicrm%2Fcontact%2Fview&reset=1&cid={caller_contact_id}"
-            speech_tracker.add_tool_note(f"Created a CiviCRM contact record for {name_str}.")
+            speech_tracker.add_task_detail(f"Created a CiviCRM contact record for {name_str}.")
             call_logger.info(f"Sending tool result to Gemini Live for function={params.function_name}, tool_result_message=" + str({"status": "success", "message": result_data["message"]}))
             await params.result_callback({"status": "success", "message": result_data["message"]})
         else:
             call_logger.info(f"Sending tool result to Gemini Live for function={params.function_name}, tool_result_message=" + str({"status": "error", "message": result_data["message"]}))
             await params.result_callback({"status": "error", "message": result_data["message"]})
+
+    async def send_sms_handler(params: FunctionCallParams):
+        message = (params.arguments.get("message") or "").strip()
+        if not message:
+            call_logger.info("SMS request rejected: empty message.")
+            await params.result_callback({"status": "error", "message": "The text message was empty. Provide the content to text to the caller."})
+            return
+        message = message[:1500]
+        from_number = call_data.get("body", {}).get("destination_number", "")
+        to_number = caller_number
+        if not to_number or to_number == "Unknown Caller" or not from_number:
+            call_logger.info(f"SMS request rejected: missing caller or destination number (to={to_number}, from={from_number}).")
+            await params.result_callback({"status": "error", "message": "I don't have a valid phone number to send the text to right now."})
+            return
+        speech_tracker.add_task_detail(f"Sent an SMS to the caller ({len(message)} chars).")
+        try:
+            async with httpx.AsyncClient(timeout=15.0) as client:
+                res = await client.post(
+                    f"https://api.twilio.com/2010-04-01/Accounts/{os.getenv('TWILIO_ACCOUNT_SID')}/Messages.json",
+                    auth=(os.getenv("TWILIO_ACCOUNT_SID"), os.getenv("TWILIO_AUTH_TOKEN")),
+                    data={"To": to_number, "From": from_number, "Body": message},
+                )
+            if res.status_code in (200, 201):
+                call_logger.info(f"SMS sent to caller ({to_number}) from {from_number}")
+                speech_tracker.add_task_detail("Text message sent to the caller.")
+                await params.result_callback({"status": "success", "message": "The text message was sent to the caller's phone. Briefly confirm that to them."})
+            else:
+                call_logger.error(f"SMS send failed ({res.status_code}): {res.text[:200]}")
+                speech_tracker.add_task_detail("SMS to the caller failed.")
+                await params.result_callback({"status": "error", "message": "The text message failed to send. Apologize briefly and offer to keep helping."})
+        except Exception as e:
+            call_logger.error(f"SMS send error: {e}")
+            await params.result_callback({"status": "error", "message": "The text message failed to send. Apologize briefly and offer to keep helping."})
 
     async def ask_support_bot_handler(params: FunctionCallParams):
         question = params.arguments.get("question", "")
@@ -937,7 +1018,7 @@ async def websocket_endpoint(websocket: WebSocket):
             return
 
         call_logger.info(f"Consulting Hermes support bot: {question[:80]}...")
-        speech_tracker.add_tool_note("Consulted the support bot for this question.")
+        speech_tracker.add_task_detail("Consulted the support bot for this question.")
 
         # Event to keep the Pipecat tool task alive
         finished_event = asyncio.Event()
@@ -1157,7 +1238,7 @@ async def websocket_endpoint(websocket: WebSocket):
         except (TypeError, ValueError):
             days_back = 0
         call_logger.info(f"Looking up events (next {days_ahead} days, past {days_back} days)")
-        speech_tracker.add_tool_note("Looked up the events calendar.")
+        speech_tracker.add_task_detail("Looked up the events calendar.")
         result_text, ok = await civicrm_agent.get_upcoming_events(days_ahead=days_ahead, days_back=days_back)
         payload = ({"status": "success", "events": result_text} if ok
                    else {"status": "error", "message": result_text})
@@ -1173,6 +1254,7 @@ async def websocket_endpoint(websocket: WebSocket):
     llm.register_function("set_info_as_primary", set_primary_handler, timeout_secs=3.0)
     llm.register_function("create_my_contact_record", create_contact_handler, timeout_secs=3.0)
     llm.register_function("ask_support_bot", ask_support_bot_handler, timeout_secs=30.0)
+    llm.register_function("send_sms", send_sms_handler, timeout_secs=15.0)
     llm.register_function("lookup_upcoming_events", lookup_events_handler, timeout_secs=10.0)
 
     async def update_call_summary_handler(params: FunctionCallParams):
