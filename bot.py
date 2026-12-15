@@ -463,7 +463,7 @@ async def websocket_endpoint(websocket: WebSocket):
         standard_tools=[
             FunctionSchema(
                 name="end_call",
-                description="Ends the phone call. CRITICAL: You MUST call this tool immediately in the exact same turn after you say goodbye or conclude the conversation. Do not wait for the user to hang up first.",
+                description="Ends the phone call. CRITICAL: You MUST call this tool immediately in the exact same turn after you say goodbye or conclude the conversation. Do not wait for the user to hang up first. Only conclude the conversation when the CALLER indicates they are done or a natural goodbye exchange has happened. NEVER call this tool merely because you could not fulfill a request (for example, the caller asked you to text or email something and you cannot) - instead offer what you CAN do: repeat the information verbally, offer a transfer to a member or volunteer, or invite them to open house. Only end the call if the caller accepts no alternative and indicates they are done.",
                 properties={},
                 required=[]
             ),
