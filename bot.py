@@ -788,6 +788,7 @@ async def websocket_endpoint(websocket: WebSocket):
             
         # Send the tool result FIRST so Gemini receives the instruction to announce the transfer
         call_logger.info(f"Sending tool result to Gemini Live for function={args.function_name}, tool_result_message=" + str({"status": "transfer_initiated"}))
+        speech_tracker.add_tool_note(f"Transferred the call to {contact_name}.")
         await args.result_callback({"status": "transfer_initiated", "instruction": f"You are now transferring the call to {contact_name}. Briefly inform the user that you are connecting them now. CRITICAL: Do NOT call the end_call tool yourself; the system handles the hangup naturally after the transfer."})
         
         # Give Gemini time to process the result and begin generating its announcement
@@ -807,11 +808,23 @@ async def websocket_endpoint(websocket: WebSocket):
                 for p in c.get("phones", []):
                     if p.get("id"):
                         valid_transfer_phone_ids.add(p["id"])
-            if len(contacts) == 1 and len(contacts[0]["phones"]) == 1:
+            if len(contacts) == 1:
                 contact = contacts[0]
-                phone = contact["phones"][0]
-                logger.info(f"Unique match found for {contact_name}: phone_id={phone['id']}.")
-                await params.result_callback({"status": "success", "phone_id": phone["id"], "display": f"{contact['display_name']} - {phone['label']}", "message": f"Found {contact_name}."})
+                phones = [p for p in contact.get("phones", []) if p.get("id")]
+                if not phones:
+                    speech_tracker.add_tool_note(f"Contact lookup for '{contact_name}': found {contact['display_name']} but no callable number on file.")
+                    await params.result_callback({"status": "error", "message": f"Found {contact['display_name']} in our system, but they don't have a callable phone number on file."})
+                    return
+                # One contact may carry several numbers - dial the primary and
+                # say so; only ask the caller to disambiguate when MULTIPLE
+                # PEOPLE matched. (Multiple numbers on one contact previously
+                # returned an error, which made the bot hesitate to transfer.)
+                phone = next((p for p in phones if p.get("is_primary")), phones[0])
+                label = phone.get("label") or "phone"
+                extra = f" Their {label} number was dialed ({len(phones)} number(s) on file)." if len(phones) > 1 else ""
+                logger.info(f"Match found for {contact_name}: phone_id={phone['id']} ({label}), {len(phones)} number(s) on file.")
+                speech_tracker.add_tool_note(f"Looked up contact '{contact_name}' - found {contact['display_name']} ({len(phones)} number(s) on file).")
+                await params.result_callback({"status": "success", "phone_id": phone["id"], "display": f"{contact['display_name']} - {label}", "message": f"Found {contact['display_name']}.{extra}"})
                 return
             error_msg = civicrm_lookup.format_disambiguation_message(contacts)
             call_logger.info(f"Sending tool result to Gemini Live for function={params.function_name}, tool_result_message=" + str({"status": "error", "message": error_msg}))
@@ -900,6 +913,7 @@ async def websocket_endpoint(websocket: WebSocket):
             if first or last:
                 caller_display_name = f"{first} {last}".strip().title()
             crm_url = f"https://10bitworks.org/wp-admin/admin.php?page=CiviCRM&q=civicrm%2Fcontact%2Fview&reset=1&cid={caller_contact_id}"
+            speech_tracker.add_tool_note(f"Created a CiviCRM contact record for {name_str}.")
             call_logger.info(f"Sending tool result to Gemini Live for function={params.function_name}, tool_result_message=" + str({"status": "success", "message": result_data["message"]}))
             await params.result_callback({"status": "success", "message": result_data["message"]})
         else:
@@ -923,6 +937,7 @@ async def websocket_endpoint(websocket: WebSocket):
             return
 
         call_logger.info(f"Consulting Hermes support bot: {question[:80]}...")
+        speech_tracker.add_tool_note("Consulted the support bot for this question.")
 
         # Event to keep the Pipecat tool task alive
         finished_event = asyncio.Event()
@@ -1142,6 +1157,7 @@ async def websocket_endpoint(websocket: WebSocket):
         except (TypeError, ValueError):
             days_back = 0
         call_logger.info(f"Looking up events (next {days_ahead} days, past {days_back} days)")
+        speech_tracker.add_tool_note("Looked up the events calendar.")
         result_text, ok = await civicrm_agent.get_upcoming_events(days_ahead=days_ahead, days_back=days_back)
         payload = ({"status": "success", "events": result_text} if ok
                    else {"status": "error", "message": result_text})

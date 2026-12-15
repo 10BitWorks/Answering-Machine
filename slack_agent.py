@@ -10,6 +10,7 @@ from loguru import logger
 
 # Active Slack sessions store: {call_sid: {"ts": str, "channel": str, "last_update": float, "cnam_name": str, "caller_number": str, "caller_location": str, "crm_url": str, "summary": str, "tasks": list, "context": object, "speech_tracker": object}}
 active_slack_sessions = {}
+after_call_posts = {}  # {call_sid: {channel, ts, blocks, text}} - main after-call post, for recording-summary updates
 
 def format_us_phone(phone_str: str) -> str:
     """
@@ -264,8 +265,8 @@ def build_after_call_blocks(call_sid: str, cnam_name: str, duration_str: str, su
 
 
     try:
-        c_val = float(call_cost.replace("$", "")) if "$" in call_cost else 0.000
-        a_val = float(ai_cost.replace("$", "")) if "$" in ai_cost else 0.000
+        c_val = float(re.sub(r"[^0-9.]", "", call_cost)) if call_cost else 0.0
+        a_val = float(re.sub(r"[^0-9.]", "", ai_cost)) if ai_cost else 0.0
         total_val = c_val + 0.0100 + a_val
         total_cost_str = f"${total_val:.4f}"
     except Exception:
@@ -634,6 +635,13 @@ async def finalize_live_call_slack_session(payload: dict, tasks: list = None, ai
                                         update_data = update_res.json()
                                         if update_data.get("ok"):
                                             logger.info(f"Successfully updated file-share message {file_share_ts} with Block Kit blocks for call {call_sid}")
+                                            # Remember the final post so the recording-summary task can append to it
+                                            after_call_posts[call_sid] = {
+                                                "channel": channel_id,
+                                                "ts": file_share_ts,
+                                                "blocks": blocks,
+                                                "text": f"Call completed with {cnam_name or caller}"
+                                            }
                                         else:
                                             logger.warning(f"chat.update on file-share message failed for call {call_sid}: {update_data}; preserving initial_comment text.")
                                     except Exception as e:
@@ -678,11 +686,12 @@ async def finalize_live_call_slack_session(payload: dict, tasks: list = None, ai
                             }
                         )
                         logger.info(f"Finalized live Slack message for call {call_sid} (fallback path without audio attachment)")
+                        after_call_posts[call_sid] = {"channel": channel_id, "ts": thread_ts, "blocks": blocks, "text": f"Call completed with {cnam_name or caller}"}
                     except Exception as e:
                         logger.error(f"Error finalizing live Slack message in fallback: {e}")
                 else:
                     try:
-                        await client.post(
+                        new_post = await client.post(
                             "https://slack.com/api/chat.postMessage",
                             headers=headers,
                             json={
@@ -691,6 +700,9 @@ async def finalize_live_call_slack_session(payload: dict, tasks: list = None, ai
                                 "text": f"Call completed with {cnam_name or caller}"
                             }
                         )
+                        new_post_data = new_post.json() if new_post.status_code == 200 else {}
+                        if new_post_data.get("ok"):
+                            after_call_posts[call_sid] = {"channel": channel_id, "ts": new_post_data.get("ts"), "blocks": blocks, "text": f"Call completed with {cnam_name or caller}"}
                         logger.info(f"Posted new final Slack message for call {call_sid} (fallback path without audio attachment)")
                     except Exception as e:
                         logger.error(f"Error posting final Slack message in fallback: {e}")
@@ -802,16 +814,35 @@ async def summarize_recording_and_post(call_sid: str, authed_recording_url: str)
     # Gemini emits markdown bold; Slack mrkdwn uses single asterisks
     summary_text = summary_text.replace("**", "*")
 
-    # Post into the call's thread (or the channel) as a follow-up
-    body = {
-        "channel": channel_id,
-        "text": f"*📼 Full-call summary (from the recording, including any transferred portion)*\n{summary_text}",
+    # Append the summary into the main after-call post (chat.update) when we
+    # know it; otherwise post standalone to the channel.
+    state = after_call_posts.pop(call_sid, None)
+    summary_block = {
+        "type": "section",
+        "text": {"type": "mrkdwn", "text": f"📼 *Full-call summary (from the recording, including any transferred portion)*\n{summary_text}"},
     }
-    if thread_ts:
-        body["thread_ts"] = thread_ts
     try:
         async with httpx.AsyncClient(timeout=30.0) as client:
             headers = {"Authorization": f"Bearer {slack_token}"}
+            if state and state.get("ts"):
+                body = {
+                    "channel": state["channel"],
+                    "ts": state["ts"],
+                    "blocks": state["blocks"] + [summary_block],
+                    "text": (state.get("text") or "") + "\n\n" + summary_text,
+                }
+                res = await client.post("https://slack.com/api/chat.update", headers=headers, json=body)
+                data = res.json()
+                if data.get("ok"):
+                    logger.info(f"Appended recording summary to main post for call {call_sid}")
+                    return
+                logger.error(f"chat.update for recording summary failed: {data}; posting standalone.")
+
+            body = {
+                "channel": channel_id,
+                "blocks": [summary_block],
+                "text": f"📼 Full-call summary (from the recording): {summary_text}",
+            }
             res = await client.post("https://slack.com/api/chat.postMessage", headers=headers, json=body)
             data = res.json()
             if data.get("ok"):

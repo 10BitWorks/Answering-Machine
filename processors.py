@@ -115,6 +115,20 @@ class SpeechTracker(FrameProcessor):
         if self.tasks:
             self.current_task = self.tasks[-1]
 
+    def add_tool_note(self, text: str):
+        """Append a tool-activity note to the current turn's details, for the
+        Slack transcript expander. details_text survives context rebuilds
+        (sync_from_context preserves it by index)."""
+        if not text:
+            return
+        task = self.current_task or (self.tasks[-1] if self.tasks else None)
+        if task is None:
+            return
+        existing = task.get("details_text", "")
+        task["details_text"] = (existing + "\n" + text).strip("\n") if existing else text
+        if self.call_logger:
+            self.call_logger.info(f"[Tool] {text}")
+
     async def _trigger_update(self):
         if self.on_turn_update:
             try:
@@ -219,7 +233,7 @@ class MetricsLogger(FrameProcessor):
             + text_in / 1e6 * self.TEXT_IN_PER_MTOK
             + text_out / 1e6 * self.TEXT_OUT_PER_MTOK
         )
-        return f"~${cost:.3f} est."
+        return f"${cost:.3f}"
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         await super().process_frame(frame, direction)
