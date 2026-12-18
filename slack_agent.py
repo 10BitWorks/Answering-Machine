@@ -124,90 +124,170 @@ def build_card_block(cnam_name: str, caller_number: str = None, caller_location:
         card["block_id"] = f"card_block_{call_sid}"
     return card
 
-def build_during_call_blocks(call_sid: str, cnam_name: str, summary: str, tasks: list, sources: list = None, caller_number: str = None, caller_location: str = None) -> list[dict]:
+def build_during_call_blocks(call_sid: str, display_name: str, summary: str, tasks: list, sources: list = None, caller_number: str = None, caller_location: str = None, tokens: tuple = None) -> list[dict]:
     """
-    Builds Slack Block Kit payload matching during-call layout with CNAM Card header.
+    Builds the during-call layout (thinking-steps schema):
+    top container (title/subtitle/summary/token context) + live transcript
+    task_card + operator steering input + transfer controls.
     """
-    card_block = build_card_block(cnam_name, caller_number=caller_number, caller_location=caller_location, call_sid=call_sid)
+    display_title = display_name.strip().title() if (display_name and display_name.strip()) else "Caller"
+    formatted_num = format_us_phone(caller_number) if caller_number else ""
+    subtitle_parts = [p for p in [formatted_num, f"- {caller_location.strip()}" if caller_location and caller_location.strip() else ""] if p]
+    subtitle_text = " ".join(subtitle_parts) if subtitle_parts else "Incoming Telephony Call"
 
-    plan_tasks = []
-    for idx, t in enumerate(tasks, 1):
-        task_id = t.get("task_id", f"task_{idx}")
-        title = t.get("title", f"Turn {idx}")
-        status = t.get("status", "complete")
-        
-        task_obj = {
-            "task_id": task_id,
-            "title": title,
-            "status": status
-        }
-        
-        if t.get("details_text"):
-            task_obj["details"] = build_rich_text_object(t["details_text"])
-            
-        if t.get("output_text"):
-            task_obj["output"] = build_rich_text_object(t["output_text"])
-            
-        if t.get("sources"):
-            task_obj["sources"] = t["sources"]
-        elif sources and idx == 1:
-            task_obj["sources"] = sources
-            
-        plan_tasks.append(task_obj)
-        
-    # Append pending task if last task is complete
-    if not plan_tasks or plan_tasks[-1].get("status") == "complete":
-        plan_tasks.append({
-            "task_id": f"task_pending_{call_sid}",
-            "title": "Listening for next response...",
-            "status": "pending"
+    token_line = ""
+    if tokens:
+        p, c, ai, ao = tokens
+        token_line = f"Prompt: {p}\tCompletion: {c}\tAudio-in: {ai}\tAudio-out: {ao}"
+
+    summary_text = summary if summary else f"Incoming call in progress from *{display_title}*..."
+
+    container = {
+        "type": "container",
+        "block_id": f"bkb_container_header_{call_sid}",
+        "title": {
+            "type": "plain_text",
+            "text": f"Incoming call from {display_title}"
+        },
+        "subtitle": {
+            "type": "plain_text",
+            "text": subtitle_text
+        },
+        "has_header_divider": True,
+        "child_blocks": [
+            {
+                "type": "section",
+                "block_id": f"section_summary_{call_sid}",
+                "text": {"type": "mrkdwn", "text": summary_text}
+            },
+        ]
+    }
+    if token_line:
+        container["child_blocks"].append({
+            "type": "context",
+            "block_id": f"context_tokens_{call_sid}",
+            "elements": [{"type": "mrkdwn", "text": token_line}]
         })
 
-    summary_text = summary if summary else f"Incoming call in progress from *{card_block['title']['text']}*..."
-    
-    blocks = [
-        card_block,
-        {
-            "type": "context",
-            "block_id": f"context_block_{call_sid}",
-            "elements": [
-                {
-                    "type": "mrkdwn",
-                    "text": summary_text
-                }
-            ]
-        },
-        {
-            "type": "plan",
-            "block_id": f"plan_block_{call_sid}",
-            "plan_id": f"plan_{call_sid}",
-            "title": f"Handling incoming call from {card_block['title']['text']}",
-            "tasks": plan_tasks
-        },
-        {
-            "type": "actions",
-            "block_id": f"hint_actions_{call_sid}",
-            "elements": [
-                {
-                    "type": "button",
-                    "action_id": "open_hint_modal",
-                    "text": {"type": "plain_text", "text": "Give me a hint", "emoji": True},
-                    "value": call_sid
-                }
-            ]
-        }
-    ]
-    return blocks
+    # Live transcript text for the task card output
+    transcript_lines = []
+    for t in tasks:
+        if t.get("title"):
+            transcript_lines.append(f"[Caller] {t['title']}")
+        if t.get("output_text"):
+            transcript_lines.append(f"[Answering Machine] {t['output_text']}")
+    transcript_text = "\n".join(transcript_lines) if transcript_lines else "Listening..."
 
-def build_after_call_blocks(call_sid: str, cnam_name: str, duration_str: str, summary: str, tasks: list, sources: list = None, caller_number: str = None, caller_location: str = None, call_cost: str = "", ai_cost: str = "", call_info: dict = None) -> list[dict]:
+    task_card = {
+        "type": "task_card",
+        "task_id": f"task_{call_sid}",
+        "title": "Live call transcript",
+        "status": "in_progress",
+        "details": {
+            "type": "rich_text",
+            "elements": [{
+                "type": "rich_text_section",
+                "elements": [
+                    {"type": "text", "text": "Answered incoming call from "},
+                    {"type": "link", "url": f"tel:{caller_number}" if caller_number else "", "text": formatted_num or caller_number or "unknown"},
+                ]
+            }]
+        },
+        "output": {
+            "type": "rich_text",
+            "elements": [{
+                "type": "rich_text_section",
+                "elements": [{"type": "text", "text": transcript_text}]
+            }]
+        },
+    }
+    if sources:
+        task_card["sources"] = sources
+
+    input_block = {
+        "dispatch_action": True,
+        "type": "input",
+        "block_id": f"input_block_{call_sid}",
+        "element": {
+            "type": "plain_text_input",
+            "action_id": "plain_text_input-action"
+        },
+        "label": {
+            "type": "plain_text",
+            "text": "Give me a hint",
+            "emoji": True
+        },
+        "optional": False
+    }
+
+    actions_block = {
+        "type": "actions",
+        "block_id": f"transfer_actions_{call_sid}",
+        "elements": [
+            {
+                "type": "button",
+                "action_id": "transfer_to_me",
+                "text": {"type": "plain_text", "text": "Transfer Call", "emoji": True},
+                "value": call_sid
+            },
+            {
+                "type": "users_select",
+                "placeholder": {"type": "plain_text", "text": "Transfer to...", "emoji": True},
+                "action_id": "transfer_to_user_select"
+            }
+        ]
+    }
+
+    return [container, task_card, input_block, actions_block]
+
+def build_after_call_blocks(call_sid: str, cnam_name: str, duration_str: str, summary: str, tasks: list, sources: list = None, caller_number: str = None, caller_location: str = None, call_cost: str = "", ai_cost: str = "", call_info: dict = None, activity_log: list = None, tokens: tuple = None) -> list[dict]:
     """
     Builds Slack Block Kit payload matching after-call-example.json layout:
-    1. Card block with title (CNAM name only), subtitle (formatted phone & location), and mobile icon
-    2. Plan block with completed turn tasks
-    3. Context block with summary text
-    4. Container block (collapsible Call Details with API Cost table)
+    1. Top container (header divider style) with native summary, secondary (recording) summary, and token context
+    2. Collapsible "Show Rough Transcript (N responses)" expander with completed turn tasks
+    3. Collapsible Call Details container (Call Info, Activity, API Cost table)
     """
-    card_block = build_card_block(cnam_name, caller_number=caller_number, caller_location=caller_location, call_sid=call_sid)
+    display_title = cnam_name.strip().title() if (cnam_name and cnam_name.strip()) else "Caller"
+    formatted_num = format_us_phone(caller_number) if caller_number else ""
+    subtitle_parts = [p for p in [formatted_num, f"- {caller_location.strip()}" if caller_location and caller_location.strip() else ""] if p]
+    subtitle_text = " ".join(subtitle_parts) if subtitle_parts else "Call completed"
+
+    # Number of bot responses = completed turns with a spoken reply
+    n_responses = len([t for t in tasks if t.get("output_text")])
+
+    token_line = ""
+    if tokens:
+        p, c, ai, ao = tokens
+        token_line = f"Prompt: {p}\tCompletion: {c}\tAudio-in: {ai}\tAudio-out: {ao}"
+
+    summary_text = summary if summary else f"Call completed with *{display_title}*."
+
+    top_container = {
+        "type": "container",
+        "block_id": f"bkb_container_header_{call_sid}",
+        "title": {
+            "type": "plain_text",
+            "text": f"Call from {display_title}"
+        },
+        "subtitle": {
+            "type": "plain_text",
+            "text": subtitle_text
+        },
+        "has_header_divider": True,
+        "child_blocks": [
+            {
+                "type": "section",
+                "block_id": f"section_summary_{call_sid}",
+                "text": {"type": "mrkdwn", "text": summary_text}
+            },
+        ]
+    }
+    if token_line:
+        top_container["child_blocks"].append({
+            "type": "context",
+            "block_id": f"context_tokens_{call_sid}",
+            "elements": [{"type": "mrkdwn", "text": token_line}]
+        })
 
     plan_tasks = []
     for idx, t in enumerate(tasks, 1):
@@ -242,29 +322,22 @@ def build_after_call_blocks(call_sid: str, cnam_name: str, duration_str: str, su
             "details": build_rich_text_object("Gracefully ended call")
         })
 
-    display_name = card_block["title"]["text"]
-    summary_text = summary if summary else f"Call completed with *{display_name}*."
-    title_text = f"{duration_str} call from {display_name}" if duration_str else f"Call from {display_name}"
-
-    plan_block = {
-        "type": "plan",
-        "block_id": f"plan_block_{call_sid}",
-        "plan_id": f"plan_{call_sid}",
-        "title": title_text,
-        "tasks": plan_tasks
-    }
-
-    context_block = {
-        "type": "context",
-        "block_id": f"context_block_{call_sid}",
-        "elements": [
+    transcript_expander = {
+        "type": "container",
+        "block_id": f"bkb_container_transcript_{call_sid}",
+        "title": {
+            "type": "plain_text",
+            "text": f"Show Rough Transcript ({n_responses} responses)"
+        },
+        "child_blocks": [
             {
-                "type": "mrkdwn",
-                "text": summary_text
+                "type": "plan",
+                "block_id": f"plan_block_{call_sid}",
+                "plan_id": f"plan_{call_sid}",
+                "tasks": plan_tasks
             }
         ]
     }
-
 
     try:
         c_val = float(re.sub(r"[^0-9.]", "", call_cost)) if call_cost else 0.0
@@ -274,16 +347,47 @@ def build_after_call_blocks(call_sid: str, cnam_name: str, duration_str: str, su
     except Exception:
         total_cost_str = "$0.00"
 
-    call_info_rows = []
+    call_info_section = []
     if call_info:
-        call_info_rows = [
-            build_rich_text_object(f"Call ID: {call_info.get('call_sid', '')}"),
-            build_rich_text_object(f"Contact ID: {call_info.get('contact_id') or 'not recognized'}"),
-            build_rich_text_object(f"Pre-call status: {call_info.get('member_status', '')}"),
+        info_lines = [
+            f"• *Call ID:* `{call_info.get('call_sid', '')}`",
+            f"• *Contact ID:* {call_info.get('contact_id') or 'not recognized'}",
+            f"• *Pre-call status:* {call_info.get('member_status', '')}",
         ]
-        membership = (call_info.get("membership") or "").strip()
+        membership = (call_info.get("membership") or "").replace("**", "*").strip()
         if membership:
-            call_info_rows.append(build_rich_text_object(f"Membership at call start: {membership[:400]}"))
+            info_lines.append(f"• *Membership at call start:* {membership[:400]}")
+        call_info_section = [
+            {
+                "type": "header",
+                "text": {
+                    "type": "plain_text",
+                    "text": "Call Info",
+                    "emoji": True
+                }
+            },
+            {
+                "type": "section",
+                "text": {"type": "mrkdwn", "text": "\n".join(info_lines)}
+            },
+        ]
+
+    activity_section = []
+    if activity_log:
+        activity_section = [
+            {
+                "type": "header",
+                "text": {
+                    "type": "plain_text",
+                    "text": "Activity",
+                    "emoji": True
+                }
+            },
+            {
+                "type": "section",
+                "text": {"type": "mrkdwn", "text": "\n".join(activity_log[-15:])}
+            },
+        ]
 
     details_container = {
         "type": "container",
@@ -294,19 +398,7 @@ def build_after_call_blocks(call_sid: str, cnam_name: str, duration_str: str, su
         },
         "is_collapsible": True,
         "default_collapsed": True,
-        "child_blocks": [
-            {
-                "type": "header",
-                "text": {
-                    "type": "plain_text",
-                    "text": "Call Info",
-                    "emoji": True
-                }
-            },
-            {
-                "type": "table",
-                "rows": call_info_rows or [[build_rich_text_object("No pre-call info recorded.")]]
-            },
+        "child_blocks": call_info_section + activity_section + [
             {
                 "type": "header",
                 "text": {
@@ -335,7 +427,7 @@ def build_after_call_blocks(call_sid: str, cnam_name: str, duration_str: str, su
         ]
     }
 
-    blocks = [card_block, plan_block, context_block, details_container]
+    blocks = [top_container, transcript_expander, details_container]
     return blocks
 
 
@@ -435,7 +527,7 @@ async def update_live_call_slack_session(call_sid: str, cnam_name: str, summary:
 
     sources = [{"type": "url", "url": url, "text": f"CiviCRM contact ({cnam})"}] if url else None
 
-    blocks = build_during_call_blocks(call_sid, cnam, current_summary, current_tasks, sources=sources, caller_number=c_number, caller_location=c_loc)
+    blocks = build_during_call_blocks(call_sid, cnam, current_summary, current_tasks, sources=sources, caller_number=c_number, caller_location=c_loc, tokens=tokens)
 
     async with httpx.AsyncClient(timeout=10.0) as client:
         headers = {"Authorization": f"Bearer {slack_token}"}
@@ -457,7 +549,7 @@ async def update_live_call_slack_session(call_sid: str, cnam_name: str, summary:
             logger.error(f"Error updating live call Slack message: {e}")
 
 
-async def finalize_live_call_slack_session(payload: dict, tasks: list = None, ai_cost: str = ""):
+async def finalize_live_call_slack_session(payload: dict, tasks: list = None, ai_cost: str = "", tokens: tuple = None):
     """
     Finalizes the live call message to the after-call layout and uploads the recording MP3 into the main channel.
     """
@@ -485,6 +577,8 @@ async def finalize_live_call_slack_session(payload: dict, tasks: list = None, ai
     crm_url = session.get("crm_url") if session else None
     
     call_info = (session.get("call_info") if session else None) or {}
+    speech_tracker = session.get("speech_tracker") if session else None
+    activity_log = speech_tracker.activity_log if speech_tracker else []
     
     summary = (summary_from_payload or (session.get("summary") if session else "")).replace("**", "*")
     final_tasks = tasks or (session.get("tasks") if session else []) or []
@@ -512,7 +606,9 @@ async def finalize_live_call_slack_session(payload: dict, tasks: list = None, ai
         caller_location=caller_location,
         call_cost=call_cost,
         ai_cost=ai_cost,
-        call_info=call_info
+        call_info=call_info,
+        activity_log=activity_log,
+        tokens=tokens
     )
 
     loc_str = f" · ⬢ {caller_location}" if caller_location else ""
@@ -750,7 +846,7 @@ async def finalize_live_call_slack_session(payload: dict, tasks: list = None, ai
     active_slack_sessions.pop(call_sid, None)
 
 
-async def summarize_recording_and_post(call_sid: str, authed_recording_url: str):
+async def summarize_recording_and_post(call_sid: str, authed_recording_url: str, caller_name: str = None, activity_log: list = None):
     """Background task: download the full Twilio recording, have Gemini summarize
     the ENTIRE call (including any transferred human-to-human portion, which the
     in-call text transcript never covers), and post the summary into the call's
@@ -815,13 +911,17 @@ async def summarize_recording_and_post(call_sid: str, authed_recording_url: str)
     summary_text = ""
     try:
         b64 = base64.b64encode(audio_bytes).decode("ascii")
+        activity_text = "\n".join(activity_log or []) or "none recorded"
         prompt = (
             "You are summarizing a complete phone call recording for the 10BitWorks makerspace team. "
-            "The call begins with an automated AI phone receptionist and MAY include a transferred "
-            "portion where the caller then speaks directly with a staff member or their voicemail - "
-            "include everything that happens after any transfer as well. Summarize: who called and why, "
-            "what the AI receptionist told them, whether the call was transferred and to whom, what was "
-            "discussed in the transferred portion, and any outcomes or follow-ups. 3-6 sentences, plain text."
+            "The call began with the 10BitWorks Answering Machine (an automated phone receptionist) and MAY "
+            "include a transferred portion where the caller then spoke directly with a staff member or their "
+            "voicemail - include everything that happens after any transfer as well. "
+            f"The caller was: {caller_name or 'unknown (no caller ID name)'}. "
+            f"Tool calls made during the call, in chronological order:\n{activity_text}\n\n"
+            "Summarize: who called and why, what the Answering Machine told them, whether the call was "
+            "transferred and to whom, what was discussed in the transferred portion, and any outcomes or "
+            "follow-ups. 3-6 sentences, plain text."
         )
         async with httpx.AsyncClient(timeout=120.0) as client:
             res = await client.post(
@@ -843,9 +943,21 @@ async def summarize_recording_and_post(call_sid: str, authed_recording_url: str)
     # Gemini emits markdown bold; Slack mrkdwn uses single asterisks
     summary_text = summary_text.replace("**", "*")
 
-    # Append the summary into the main after-call post (chat.update) when we
-    # know it; otherwise post standalone to the channel.
+    # Append the secondary summary into the main after-call post: inserted as a
+    # section inside the top container, in the same format as the native
+    # summary section. Falls back to a standalone post when the main post
+    # wasn't tracked.
     state = after_call_posts.pop(call_sid, None)
+    container = None
+    if state and state.get("blocks"):
+        first = state["blocks"][0]
+        if first.get("type") == "container":
+            container = first
+            container["child_blocks"].insert(1, {
+                "type": "section",
+                "block_id": f"section_recording_summary_{call_sid}",
+                "text": {"type": "mrkdwn", "text": summary_text},
+            })
     summary_block = {
         "type": "section",
         "text": {"type": "mrkdwn", "text": summary_text},
@@ -853,11 +965,11 @@ async def summarize_recording_and_post(call_sid: str, authed_recording_url: str)
     try:
         async with httpx.AsyncClient(timeout=30.0) as client:
             headers = {"Authorization": f"Bearer {slack_token}"}
-            if state and state.get("ts"):
+            if state and state.get("ts") and container is not None:
                 body = {
                     "channel": state["channel"],
                     "ts": state["ts"],
-                    "blocks": state["blocks"] + [summary_block],
+                    "blocks": state["blocks"],
                     "text": (state.get("text") or "") + "\n\n" + summary_text,
                 }
                 res = await client.post("https://slack.com/api/chat.update", headers=headers, json=body)

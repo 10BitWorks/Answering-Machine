@@ -1,4 +1,5 @@
 import asyncio
+from datetime import datetime
 from pipecat.processors.frame_processor import FrameProcessor, FrameDirection
 from pipecat.metrics.metrics import LLMUsageMetricsData
 from pipecat.frames.frames import (
@@ -32,15 +33,21 @@ class SpeechTracker(FrameProcessor):
         self.on_turn_update = on_turn_update
         self.call_logger = call_logger
         self.current_task = None
+        # Chronological tool/operator activity notes for the Slack expander's
+        # Activity section. Kept separate from turns: attaching notes to turns
+        # drifts when 3.8 transcription/context pairing lags.
+        self.activity_log = []
 
     def add_task_detail(self, detail_text: str):
-        """Adds internal tool/action detail to the active turn task."""
-        if self.current_task:
-            self.current_task["details_text"] = detail_text
-        elif self.tasks:
-            self.tasks[-1]["details_text"] = detail_text
-        if self.on_turn_update:
-            asyncio.create_task(self._trigger_update())
+        """Records a tool/operator activity note with a timestamp for the Slack
+        expander's Activity section. Chronological by nature - no turn
+        attachment, so ordering is always correct."""
+        if not detail_text:
+            return
+        ts = datetime.now().strftime("%H:%M:%S")
+        self.activity_log.append(f"{ts} — {detail_text}")
+        if self.call_logger:
+            self.call_logger.info(f"[Activity] {detail_text}")
 
     def sync_from_context(self, context_messages: list):
         """
