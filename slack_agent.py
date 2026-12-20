@@ -322,6 +322,18 @@ def build_after_call_blocks(call_sid: str, cnam_name: str, duration_str: str, su
             "details": build_rich_text_object("Gracefully ended call")
         })
 
+    transcript_turns = []
+    for idx, t in enumerate(tasks, 1):
+        title = (t.get("title") or "").strip()
+        output = (t.get("output_text") or "").strip()
+        seg = f"*Caller:* {title}" if title else "*Caller:* (unclear)"
+        if output:
+            seg += f"\n*Answering Machine:* {output}"
+        transcript_turns.append({
+            "type": "section",
+            "text": {"type": "mrkdwn", "text": seg}
+        })
+
     transcript_expander = {
         "type": "container",
         "block_id": f"bkb_container_transcript_{call_sid}",
@@ -329,12 +341,10 @@ def build_after_call_blocks(call_sid: str, cnam_name: str, duration_str: str, su
             "type": "plain_text",
             "text": f"Show Rough Transcript ({n_responses} responses)"
         },
-        "child_blocks": [
+        "child_blocks": transcript_turns or [
             {
-                "type": "plan",
-                "block_id": f"plan_block_{call_sid}",
-                "plan_id": f"plan_{call_sid}",
-                "tasks": plan_tasks
+                "type": "section",
+                "text": {"type": "mrkdwn", "text": "No conversation captured."}
             }
         ]
     }
