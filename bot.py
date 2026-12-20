@@ -710,11 +710,12 @@ async def websocket_endpoint(websocket: WebSocket):
             system_instruction=SYSTEM_PROMPT,
             voice=selected_voice,
             vad=GeminiVADParams(
-                # HIGH start sensitivity: short caller affirmations ("yup", "yes")
-                # after a "Sound good?" prompt must open a turn - LOW silently
-                # dropped them, leaving callers in dead air until they spoke a
-                # full sentence (Cannon billing-transfer call, 2026-12-13).
-                start_sensitivity="START_SENSITIVITY_HIGH"
+                # LOW: HIGH opened turns on every background noise burst, which
+                # on prod (2026-12-18) produced 29 phantom turns in one call -
+                # language-switching chaos, "are you there?" loops, and a
+                # 7-minute self-conversation. The cost of LOW (occasionally
+                # missing a short "yup") is far smaller than that failure mode.
+                start_sensitivity="START_SENSITIVITY_LOW"
             )
         ),
         tools=tools,
