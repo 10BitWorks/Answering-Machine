@@ -83,7 +83,7 @@ async def health():
 GOOGLE_API_KEY = os.getenv("GOOGLE_API_KEY")
 # Note: Using the model name without the "models/" prefix or v1alpha features
 # was required to resolve the 1011 internal error.
-MODEL_NAME = "gemini-3.8-live"
+MODEL_NAME = "gemini-3.8-live-extended-thinking"
 
 required_env_vars = [
     "GOOGLE_API_KEY",
@@ -716,7 +716,12 @@ async def websocket_endpoint(websocket: WebSocket):
                 # 7-minute self-conversation. The cost of LOW (occasionally
                 # missing a short "yup") is far smaller than that failure mode.
                 start_sensitivity="START_SENSITIVITY_LOW"
-            )
+            ),
+            # Extended Thinking model: background reasoning with conversational
+            # fillers. LOW keeps reply latency near the standard model while
+            # still allowing multi-step tool use. Pipecat would default to LOW
+            # anyway - set explicitly for determinism.
+            thinking={"thinking_level": "LOW"}
         ),
         tools=tools,
         reconnect_on_error=False
