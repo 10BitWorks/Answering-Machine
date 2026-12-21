@@ -721,7 +721,7 @@ async def websocket_endpoint(websocket: WebSocket):
             # fillers. MEDIUM gives deeper multi-step tool planning; LOW was
             # near-standard latency. Pipecat defaults to LOW when unset -
             # set explicitly for determinism.
-            thinking={"thinking_level": "MEDIUM"}
+            thinking={"thinking_level": "MEDIUM", "include_thoughts": True}
         ),
         tools=tools,
         reconnect_on_error=False
@@ -768,7 +768,9 @@ async def websocket_endpoint(websocket: WebSocket):
         # 1. Wait for bot to START speaking (the "Goodbye" turn)
         # We look for the transition into speaking state.
         start_wait = asyncio.get_event_loop().time()
-        max_start_wait = 5.0 # Max time to wait for the LLM to start its final turn
+        # MEDIUM/HIGH thinking models reason before speaking the goodbye -
+        # 5s was too short and hung up silently mid-reasoning (2026-12-21).
+        max_start_wait = 12.0 # Max time to wait for the LLM to start its final turn
         
         while not speech_tracker.is_speaking and (asyncio.get_event_loop().time() - start_wait) < max_start_wait:
             await asyncio.sleep(0.05)

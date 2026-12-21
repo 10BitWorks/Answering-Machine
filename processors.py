@@ -8,6 +8,7 @@ from pipecat.frames.frames import (
     BotStoppedSpeakingFrame,
     TranscriptionFrame,
     LLMContextFrame,
+    LLMThoughtTextFrame,
     TextFrame,
     AudioRawFrame,
     MetricsFrame,
@@ -230,6 +231,12 @@ class MetricsLogger(FrameProcessor):
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         await super().process_frame(frame, direction)
+        if isinstance(frame, LLMThoughtTextFrame):
+            # Thinking-model audit trail: log the model's background reasoning
+            # summaries as they stream (requires include_thoughts in the
+            # thinking config). Thoughts are fully-formed text, not chunks.
+            if self.call_logger:
+                self.call_logger.info(f"[Thought] [{frame.text.strip()[:300]}]")
         if isinstance(frame, MetricsFrame):
             for data in frame.data:
                 if isinstance(data, LLMUsageMetricsData):
