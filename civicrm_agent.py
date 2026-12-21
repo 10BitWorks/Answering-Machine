@@ -166,9 +166,10 @@ async def set_primary_record(entity: str, record_id: int):
     data = await _call_api(entity, "save", params)
     return f"{entity} updated to primary." if not data.get("is_error") else f"Error: {data.get('error_message')}"
 
-async def create_contact(first_name: str, last_name: str, phone_number: str, organization_name: str = None):
+async def create_contact(first_name: str, last_name: str, phone_number: str, organization_name: str = None, is_test: bool = False):
     """
     Creates a new contact (Individual or Organization) and associates the phone number if valid.
+    Contacts created on the test line are flagged is_test for easy cleanup.
     """
     record = {}
     if first_name or last_name:
@@ -181,7 +182,10 @@ async def create_contact(first_name: str, last_name: str, phone_number: str, org
         record["organization_name"] = organization_name
     else:
         return {"success": False, "message": "Must provide either name or organization_name"}
-        
+
+    if is_test:
+        record["is_test"] = 1
+
     params = {
         "records": [record]
     }

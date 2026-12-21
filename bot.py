@@ -1022,7 +1022,10 @@ async def websocket_endpoint(websocket: WebSocket):
         
         name_str = f"{first} {last}".strip() if (first or last) else org
         logger.info(f"Bot creating new contact: {name_str} for number {caller_number}")
-        result_data = await civicrm_agent.create_contact(first, last, caller_number, org)
+        # Calls to the test line create is_test contacts in CiviCRM (easy cleanup)
+        destination = call_data.get("body", {}).get("destination_number", "")
+        is_test_call = "8559042954" in destination
+        result_data = await civicrm_agent.create_contact(first, last, caller_number, org, is_test=is_test_call)
         if result_data["success"]:
             caller_contact_id = result_data["contact_id"]
             # Update the caller's display name and CRM link so the Slack card
