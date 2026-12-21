@@ -798,7 +798,7 @@ async def websocket_endpoint(websocket: WebSocket):
         pending_hangups.add(call_sid)
 
         # Send the tool result FIRST so Gemini receives the instruction to say goodbye
-        result = {"status": "hangup_initiated", "instruction": "You are now hanging up. Say a brief and polite goodbye and end with the tagline: Come and Make It! Say the tagline exactly once, as the very last words before the connection is severed. Do not repeat it or say goodbye again after it."}
+        result = {"status": "hangup_initiated", "instruction": "You are now hanging up. Say a brief and polite goodbye and end with the tagline: Come and Make It! Say the tagline exactly once, as the very last words before the connection is severed. Do not repeat it or say goodbye again after it. Do NOT narrate or describe your internal processing (never say things like 'preparing to finalize records' or anything about records, systems, or tools) - speak ONLY the goodbye and the tagline, nothing else."}
         call_logger.info(f"Sending tool result to Gemini Live for function={params.function_name}, tool_result_message=" + str(result))
         await params.result_callback(result)
         

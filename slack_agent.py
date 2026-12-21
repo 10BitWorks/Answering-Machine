@@ -341,6 +341,8 @@ def build_after_call_blocks(call_sid: str, cnam_name: str, duration_str: str, su
             "type": "plain_text",
             "text": f"Show Rough Transcript ({n_responses} responses)"
         },
+        "is_collapsible": True,
+        "default_collapsed": True,
         "child_blocks": transcript_turns or [
             {
                 "type": "section",
