@@ -208,20 +208,23 @@ async def create_contact(first_name: str, last_name: str, phone_number: str, org
         "message": msg
     }
 
-async def log_call_activity(contact_id: int, subject: str, details: str):
+async def log_call_activity(contact_id: int, subject: str, details: str, is_test: bool = False):
     """
     Creates a 'Phone Call' activity (type 2) in CiviCRM associated with the given contact.
     """
     system_contact_id = int(os.getenv("CIVICRM_SYSTEM_CONTACT_ID", "3800"))
-    params = {
-        "values": {
+    values = {
             "activity_type_id": 2, # 2 typically means Phone Call in CiviCRM
             "subject": subject,
             "details": details,
             "status_id": 2, # 2 typically means Completed
             "source_contact_id": system_contact_id,
             "target_contact_id": [contact_id]
-        }
+    }
+    if is_test:
+        values["is_test"] = 1
+    params = {
+        "values": values
     }
     data = await _call_api("Activity", "create", params)
     return not data.get("is_error")

@@ -1542,10 +1542,13 @@ async def websocket_endpoint(websocket: WebSocket):
                     call_transcripts[call_sid] = transcript
 
                 if caller_contact_id:
+                    # Test-line calls flag the activity as test (matches the contact's is_test flag)
+                    call_destination = call_data.get("body", {}).get("destination_number", "")
+                    is_test_call = "8559042954" in call_destination
                     if transcript:
                         try:
-                            await civicrm_agent.log_call_activity(caller_contact_id, "Inbound Call via 10Bot", f"Call Transcript:\n\n{transcript}")
-                            call_logger.info(f"Logged transcript to CiviCRM for contact {caller_contact_id}")
+                            await civicrm_agent.log_call_activity(caller_contact_id, "Inbound Call via 10Bot", f"Call Transcript:\n\n{transcript}", is_test=is_test_call)
+                            call_logger.info(f"Logged transcript to CiviCRM for contact {caller_contact_id} (is_test={is_test_call})")
                         except Exception as e:
                             call_logger.error(f"Failed to log transcript to CiviCRM: {e}")
                         
