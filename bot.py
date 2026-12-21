@@ -718,10 +718,10 @@ async def websocket_endpoint(websocket: WebSocket):
                 start_sensitivity="START_SENSITIVITY_LOW"
             ),
             # Extended Thinking model: background reasoning with conversational
-            # fillers. LOW keeps reply latency near the standard model while
-            # still allowing multi-step tool use. Pipecat would default to LOW
-            # anyway - set explicitly for determinism.
-            thinking={"thinking_level": "LOW"}
+            # fillers. MEDIUM gives deeper multi-step tool planning; LOW was
+            # near-standard latency. Pipecat defaults to LOW when unset -
+            # set explicitly for determinism.
+            thinking={"thinking_level": "MEDIUM"}
         ),
         tools=tools,
         reconnect_on_error=False
