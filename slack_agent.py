@@ -955,33 +955,24 @@ async def summarize_recording_and_post(call_sid: str, authed_recording_url: str,
     # Gemini emits markdown bold; Slack mrkdwn uses single asterisks
     summary_text = summary_text.replace("**", "*")
 
-    # Append the secondary summary into the main after-call post: inserted as a
-    # section inside the top container, in the same format as the native
-    # summary section. Falls back to a standalone post when the main post
-    # wasn't tracked.
+    # Append the secondary (outside-model) summary to the main after-call post
+    # as a ROOT context block - the original summary style: fine-print font,
+    # outside the top container. Falls back to a standalone post when the main
+    # post wasn't tracked.
     state = after_call_posts.pop(call_sid, None)
-    container = None
-    if state and state.get("blocks"):
-        first = state["blocks"][0]
-        if first.get("type") == "container":
-            container = first
-            container["child_blocks"].insert(1, {
-                "type": "section",
-                "block_id": f"section_recording_summary_{call_sid}",
-                "text": {"type": "mrkdwn", "text": summary_text},
-            })
     summary_block = {
-        "type": "section",
-        "text": {"type": "mrkdwn", "text": summary_text},
+        "type": "context",
+        "block_id": f"context_recording_summary_{call_sid}",
+        "elements": [{"type": "mrkdwn", "text": summary_text}],
     }
     try:
         async with httpx.AsyncClient(timeout=30.0) as client:
             headers = {"Authorization": f"Bearer {slack_token}"}
-            if state and state.get("ts") and container is not None:
+            if state and state.get("ts"):
                 body = {
                     "channel": state["channel"],
                     "ts": state["ts"],
-                    "blocks": state["blocks"],
+                    "blocks": state["blocks"] + [summary_block],
                     "text": (state.get("text") or "") + "\n\n" + summary_text,
                 }
                 res = await client.post("https://slack.com/api/chat.update", headers=headers, json=body)
