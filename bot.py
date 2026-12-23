@@ -83,7 +83,7 @@ async def health():
 GOOGLE_API_KEY = os.getenv("GOOGLE_API_KEY")
 # Note: Using the model name without the "models/" prefix or v1alpha features
 # was required to resolve the 1011 internal error.
-MODEL_NAME = "gemini-3.8-live"
+MODEL_NAME = "gemini-3.8-live-extended-thinking"
 
 required_env_vars = [
     "GOOGLE_API_KEY",
@@ -333,6 +333,7 @@ async def recording_callback(request: Request):
             payload["RecordingUrl"],
             caller_name=caller_name_for_summary,
             activity_log=(tracker.activity_log if tracker else []),
+            live_summary=payload.get("Summary", ""),
         ))
     return Response(status_code=204)
 
@@ -716,7 +717,12 @@ async def websocket_endpoint(websocket: WebSocket):
                 # 7-minute self-conversation. The cost of LOW (occasionally
                 # missing a short "yup") is far smaller than that failure mode.
                 start_sensitivity="START_SENSITIVITY_LOW"
-            )
+            ),
+            # Extended Thinking model: background reasoning with conversational
+            # fillers. MEDIUM gives deeper multi-step tool planning; LOW was
+            # near-standard latency. Pipecat defaults to LOW when unset -
+            # set explicitly for determinism.
+            thinking={"thinking_level": "MEDIUM", "include_thoughts": True}
         ),
         tools=tools,
         reconnect_on_error=False
@@ -793,7 +799,7 @@ async def websocket_endpoint(websocket: WebSocket):
         pending_hangups.add(call_sid)
 
         # Send the tool result FIRST so Gemini receives the instruction to say goodbye
-        result = {"status": "hangup_initiated", "instruction": "You are now hanging up. Say a brief and polite goodbye and end with the tagline: Come and Make It! Say the tagline exactly once, as the very last words before the connection is severed. Do not repeat it or say goodbye again after it."}
+        result = {"status": "hangup_initiated", "instruction": "Hangup initiated. Say a brief goodbye and end with the tagline: Come and Make It!"}
         call_logger.info(f"Sending tool result to Gemini Live for function={params.function_name}, tool_result_message=" + str(result))
         await params.result_callback(result)
         
@@ -916,7 +922,14 @@ async def websocket_endpoint(websocket: WebSocket):
         contact_name = params.arguments.get("contact_name")
         call_logger.info(f"Bot requesting CiviCRM lookup for: {contact_name}")
         try:
-            contacts = await asyncio.wait_for(civicrm_lookup.lookup_contact_by_name(contact_name), timeout=4.5)
+            contacts = await asyncio.wait_for(civicrm_lookup.lookup_contact_by_name(contact_name), timeout=12.5)
+            if contacts is None:
+                # Backend unavailable (distinct from "no contact found") - the
+                # CiviCRM backend intermittently 503-flaps; never tell the
+                # caller a known contact doesn't exist during a flap.
+                call_logger.error("CiviCRM backend unavailable during contact lookup")
+                await params.result_callback({"status": "error", "message": "The member system is briefly unavailable. Apologize to the caller and offer to take a message or try again in a moment."})
+                return
             for c in contacts:
                 for p in c.get("phones", []):
                     if p.get("id"):
@@ -1017,7 +1030,10 @@ async def websocket_endpoint(websocket: WebSocket):
         
         name_str = f"{first} {last}".strip() if (first or last) else org
         logger.info(f"Bot creating new contact: {name_str} for number {caller_number}")
-        result_data = await civicrm_agent.create_contact(first, last, caller_number, org)
+        # Calls to the test line create is_test contacts in CiviCRM (easy cleanup)
+        destination = call_data.get("body", {}).get("destination_number", "")
+        is_test_call = "8559042954" in destination
+        result_data = await civicrm_agent.create_contact(first, last, caller_number, org, is_test=is_test_call)
         if result_data["success"]:
             caller_contact_id = result_data["contact_id"]
             # Update the caller's display name and CRM link so the Slack card
@@ -1319,7 +1335,7 @@ async def websocket_endpoint(websocket: WebSocket):
     llm.register_function("end_call", hang_up, timeout_secs=10.0)
     llm.register_function("report_missing_knowledge", notify_slack, timeout_secs=2.0)
     llm.register_function("transfer_call", transfer_call_handler, timeout_secs=10.0)
-    llm.register_function("lookup_contact", lookup_contact_handler, timeout_secs=3.0)
+    llm.register_function("lookup_contact", lookup_contact_handler, timeout_secs=12.0)
     llm.register_function("add_new_address", add_address_handler, timeout_secs=3.0)
     llm.register_function("add_new_email", add_email_handler, timeout_secs=3.0)
     llm.register_function("set_info_as_primary", set_primary_handler, timeout_secs=3.0)
@@ -1534,10 +1550,13 @@ async def websocket_endpoint(websocket: WebSocket):
                     call_transcripts[call_sid] = transcript
 
                 if caller_contact_id:
+                    # Test-line calls flag the activity as test (matches the contact's is_test flag)
+                    call_destination = call_data.get("body", {}).get("destination_number", "")
+                    is_test_call = "8559042954" in call_destination
                     if transcript:
                         try:
-                            await civicrm_agent.log_call_activity(caller_contact_id, "Inbound Call via 10Bot", f"Call Transcript:\n\n{transcript}")
-                            call_logger.info(f"Logged transcript to CiviCRM for contact {caller_contact_id}")
+                            await civicrm_agent.log_call_activity(caller_contact_id, "Inbound Call via 10Bot", f"Call Transcript:\n\n{transcript}", is_test=is_test_call)
+                            call_logger.info(f"Logged transcript to CiviCRM for contact {caller_contact_id} (is_test={is_test_call})")
                         except Exception as e:
                             call_logger.error(f"Failed to log transcript to CiviCRM: {e}")
                         

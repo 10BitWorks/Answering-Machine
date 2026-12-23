@@ -341,6 +341,8 @@ def build_after_call_blocks(call_sid: str, cnam_name: str, duration_str: str, su
             "type": "plain_text",
             "text": f"Show Rough Transcript ({n_responses} responses)"
         },
+        "is_collapsible": True,
+        "default_collapsed": True,
         "child_blocks": transcript_turns or [
             {
                 "type": "section",
@@ -856,7 +858,7 @@ async def finalize_live_call_slack_session(payload: dict, tasks: list = None, ai
     active_slack_sessions.pop(call_sid, None)
 
 
-async def summarize_recording_and_post(call_sid: str, authed_recording_url: str, caller_name: str = None, activity_log: list = None):
+async def summarize_recording_and_post(call_sid: str, authed_recording_url: str, caller_name: str = None, activity_log: list = None, live_summary: str = None):
     """Background task: download the full Twilio recording, have Gemini summarize
     the ENTIRE call (including any transferred human-to-human portion, which the
     in-call text transcript never covers), and post the summary into the call's
@@ -917,21 +919,31 @@ async def summarize_recording_and_post(call_sid: str, authed_recording_url: str,
         logger.error(f"Could not download recording for call {call_sid}; skipping recording summary.")
         return
 
-    # Summarize the full call from the audio via Gemini
+    # QA-review pass: ADDITIONS ONLY - the live summary already covers the
+    # basics; this pass flags what it missed plus interaction-quality
+    # observations (timing, UX, mishearings). The full recording (including
+    # any transferred portion) is what this model hears.
     summary_text = ""
     try:
         b64 = base64.b64encode(audio_bytes).decode("ascii")
         activity_text = "\n".join(activity_log or []) or "none recorded"
+        live = (live_summary or "").strip() or "(no live summary was recorded)"
         prompt = (
-            "You are summarizing a complete phone call recording for the 10BitWorks makerspace team. "
-            "The call began with the 10BitWorks Answering Machine (an automated phone receptionist) and MAY "
-            "include a transferred portion where the caller then spoke directly with a staff member or their "
-            "voicemail - include everything that happens after any transfer as well. "
+            "You are a QA reviewer adding a follow-up note to the Slack report of a completed "
+            "10BitWorks makerspace phone call. The call began with the 10BitWorks Answering Machine "
+            "(an automated phone receptionist) and MAY include a transferred portion where the caller "
+            "spoke directly with a staff member or their voicemail - cover everything after any transfer "
+            "as well. "
             f"The caller was: {caller_name or 'unknown (no caller ID name)'}. "
             f"Tool calls made during the call, in chronological order:\n{activity_text}\n\n"
-            "Summarize: who called and why, what the Answering Machine told them, whether the call was "
-            "transferred and to whom, what was discussed in the transferred portion, and any outcomes or "
-            "follow-ups. 3-6 sentences, plain text."
+            "The Answering Machine's own live summary of the call, already posted above, was:\n"
+            f"\"{live}\"\n\n"
+            "Write ONLY what that live summary missed, if anything - do not repeat it. Even on an "
+            "ordinary call, note anything about the quality of the interaction worth flagging to the "
+            "team: timing issues (long waits, slow responses), UX problems (confusion, misheard words, "
+            "dead air, language mix-ups), or how the exchange went overall. If the live summary already "
+            "covers everything and the interaction was clean, say so in one short sentence. "
+            "3-6 sentences max, plain text."
         )
         async with httpx.AsyncClient(timeout=120.0) as client:
             res = await client.post(
@@ -953,33 +965,24 @@ async def summarize_recording_and_post(call_sid: str, authed_recording_url: str,
     # Gemini emits markdown bold; Slack mrkdwn uses single asterisks
     summary_text = summary_text.replace("**", "*")
 
-    # Append the secondary summary into the main after-call post: inserted as a
-    # section inside the top container, in the same format as the native
-    # summary section. Falls back to a standalone post when the main post
-    # wasn't tracked.
+    # Append the secondary (outside-model) summary to the main after-call post
+    # as a ROOT context block - the original summary style: fine-print font,
+    # outside the top container. Falls back to a standalone post when the main
+    # post wasn't tracked.
     state = after_call_posts.pop(call_sid, None)
-    container = None
-    if state and state.get("blocks"):
-        first = state["blocks"][0]
-        if first.get("type") == "container":
-            container = first
-            container["child_blocks"].insert(1, {
-                "type": "section",
-                "block_id": f"section_recording_summary_{call_sid}",
-                "text": {"type": "mrkdwn", "text": summary_text},
-            })
     summary_block = {
-        "type": "section",
-        "text": {"type": "mrkdwn", "text": summary_text},
+        "type": "context",
+        "block_id": f"context_recording_summary_{call_sid}",
+        "elements": [{"type": "mrkdwn", "text": summary_text}],
     }
     try:
         async with httpx.AsyncClient(timeout=30.0) as client:
             headers = {"Authorization": f"Bearer {slack_token}"}
-            if state and state.get("ts") and container is not None:
+            if state and state.get("ts"):
                 body = {
                     "channel": state["channel"],
                     "ts": state["ts"],
-                    "blocks": state["blocks"],
+                    "blocks": state["blocks"] + [summary_block],
                     "text": (state.get("text") or "") + "\n\n" + summary_text,
                 }
                 res = await client.post("https://slack.com/api/chat.update", headers=headers, json=body)
