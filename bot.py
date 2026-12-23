@@ -333,6 +333,7 @@ async def recording_callback(request: Request):
             payload["RecordingUrl"],
             caller_name=caller_name_for_summary,
             activity_log=(tracker.activity_log if tracker else []),
+            live_summary=payload.get("Summary", ""),
         ))
     return Response(status_code=204)
 
