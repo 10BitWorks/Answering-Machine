@@ -81,27 +81,29 @@ async def lookup_contact_by_name(full_name: str):
         "params": json.dumps(params)
     }
     
-    try:
-        async with httpx.AsyncClient() as client:
-            response = await client.post(url, headers=headers, data=body)
-            response.raise_for_status()
-            data = response.json()
-            
-            if data.get("is_error"):
-                logger.error(f"CiviCRM API error: {data.get('error_message')}")
-                return []
-            
-            # If exact match yields 0, try CONTAINS
-            if not data.get("values"):
-                params["where"] = where_contains
-                body["params"] = json.dumps(params)
+    # Retry transient backend failures (the CiviCRM backend intermittently
+    # 503s - masking that as "not found" made the bot falsely tell callers
+    # a known contact didn't exist, Canaan Wilson call 2026-12-22).
+    # Returns None on backend failure (distinct from [] = genuinely not found).
+    for attempt in range(2):
+        try:
+            async with httpx.AsyncClient() as client:
                 response = await client.post(url, headers=headers, data=body)
                 response.raise_for_status()
                 data = response.json()
-            
-            if data.get("is_error") or not data.get("values"):
+
+                # If exact match yields 0, try CONTAINS
+                if not data.get("values"):
+                    params["where"] = where_contains
+                    body["params"] = json.dumps(params)
+                    response = await client.post(url, headers=headers, data=body)
+                    response.raise_for_status()
+                    data = response.json()
+
+            if data.get("is_error"):
+                logger.error(f"CiviCRM API error: {data.get('error_message')}")
                 return []
-            
+
             contacts = []
             for val in data.get("values", []):
                 contact = {
@@ -133,9 +135,13 @@ async def lookup_contact_by_name(full_name: str):
             
             return contacts
             
-    except Exception as e:
-        logger.error(f"Failed to lookup CiviCRM contact: {e}")
-        return []
+        except Exception as e:
+            logger.error(f"CiviCRM lookup attempt {attempt + 1} failed: {e}")
+            if attempt < 1:
+                await asyncio.sleep(2.0)
+
+    logger.error(f"Failed to lookup CiviCRM contact after retry: {url}")
+    return None
 
 def format_disambiguation_message(contacts):
     """
@@ -251,32 +257,40 @@ async def lookup_contact_by_phone(phone_number: str):
         "params": json.dumps(params)
     }
     
-    try:
-        async with httpx.AsyncClient(timeout=4.5) as client:
-            response = await client.post(url, headers=headers, data=body)
-            response.raise_for_status()
-            data = response.json()
-            
-            if data.get("is_error") or not data.get("values"):
+    # Retry transient backend failures: returning None here masks a backend
+    # outage as "unrecognized caller" (Canaan Wilson call 2026-12-22, where the
+    # CiviCRM backend 503-flapped). None on failure, result on success.
+    for attempt in range(2):
+        try:
+            async with httpx.AsyncClient(timeout=4.5) as client:
+                response = await client.post(url, headers=headers, data=body)
+                response.raise_for_status()
+                data = response.json()
+                
+                if data.get("is_error") or not data.get("values"):
+                    return None
+                    
+                val = data["values"][0]
+                name = val.get("contact_id.first_name") or val.get("contact_id.display_name")
+                display_name = val.get("contact_id.display_name")
+                first_name = val.get("contact_id.first_name")
+                nick_name = val.get("contact_id.nick_name")
+                contact_id = val.get("contact_id")
+                
+                if name and contact_id:
+                    return {
+                        "name": name, 
+                        "display_name": display_name,
+                        "first_name": first_name,
+                        "nick_name": nick_name,
+                        "contact_id": contact_id
+                    }
                 return None
                 
-            val = data["values"][0]
-            name = val.get("contact_id.first_name") or val.get("contact_id.display_name")
-            display_name = val.get("contact_id.display_name")
-            first_name = val.get("contact_id.first_name")
-            nick_name = val.get("contact_id.nick_name")
-            contact_id = val.get("contact_id")
-            
-            if name and contact_id:
-                return {
-                    "name": name, 
-                    "display_name": display_name,
-                    "first_name": first_name,
-                    "nick_name": nick_name,
-                    "contact_id": contact_id
-                }
-            return None
-            
-    except Exception as e:
-        logger.error(f"Failed to lookup CiviCRM phone: {e}")
-        return None
+        except Exception as e:
+            logger.error(f"Failed to lookup CiviCRM phone (attempt {attempt + 1}): {e}")
+            if attempt < 1:
+                await asyncio.sleep(2.0)
+
+    logger.error("Failed to lookup CiviCRM phone after retry")
+    return None

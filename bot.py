@@ -921,7 +921,14 @@ async def websocket_endpoint(websocket: WebSocket):
         contact_name = params.arguments.get("contact_name")
         call_logger.info(f"Bot requesting CiviCRM lookup for: {contact_name}")
         try:
-            contacts = await asyncio.wait_for(civicrm_lookup.lookup_contact_by_name(contact_name), timeout=4.5)
+            contacts = await asyncio.wait_for(civicrm_lookup.lookup_contact_by_name(contact_name), timeout=12.5)
+            if contacts is None:
+                # Backend unavailable (distinct from "no contact found") - the
+                # CiviCRM backend intermittently 503-flaps; never tell the
+                # caller a known contact doesn't exist during a flap.
+                call_logger.error("CiviCRM backend unavailable during contact lookup")
+                await params.result_callback({"status": "error", "message": "The member system is briefly unavailable. Apologize to the caller and offer to take a message or try again in a moment."})
+                return
             for c in contacts:
                 for p in c.get("phones", []):
                     if p.get("id"):
@@ -1327,7 +1334,7 @@ async def websocket_endpoint(websocket: WebSocket):
     llm.register_function("end_call", hang_up, timeout_secs=10.0)
     llm.register_function("report_missing_knowledge", notify_slack, timeout_secs=2.0)
     llm.register_function("transfer_call", transfer_call_handler, timeout_secs=10.0)
-    llm.register_function("lookup_contact", lookup_contact_handler, timeout_secs=3.0)
+    llm.register_function("lookup_contact", lookup_contact_handler, timeout_secs=12.0)
     llm.register_function("add_new_address", add_address_handler, timeout_secs=3.0)
     llm.register_function("add_new_email", add_email_handler, timeout_secs=3.0)
     llm.register_function("set_info_as_primary", set_primary_handler, timeout_secs=3.0)
