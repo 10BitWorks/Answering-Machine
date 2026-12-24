@@ -655,7 +655,7 @@ async def websocket_endpoint(websocket: WebSocket):
             ),
             FunctionSchema(
                 name="ask_support_bot",
-                description="Delegate a question to the 10BitWorks support bot, which CAN search Slack archives and community discussions on your behalf - you cannot search Slack directly, but you can always delegate to this tool. Use it whenever: the caller asks what people have said, posted, or discussed on Slack; the caller asks for any specific detail missing from your knowledge - capacities, model numbers, specifications, prices, names, schedules; or you are about to say 'I don't know', 'I don't have that on hand', or tell the caller to check Slack or the website. NEVER deflect a specific question to the website or open house without first consulting this tool. This tool returns a 'processing' instruction telling you to stall naturally while the answer is fetched in the background. Feel free to chat with them (see missions) while you wait.",
+                description="Delegate a question to the 10BitWorks support bot, which CAN search Slack archives and community discussions on your behalf - you cannot search Slack directly, but you can always delegate to this tool. Use it whenever: the caller asks what people have said, posted, or discussed on Slack; the caller asks for any specific detail missing from your knowledge - capacities, model numbers, specifications, prices, names, schedules; or you are about to say 'I don't know', 'I don't have that on hand', or tell the caller to check Slack or the website. NEVER deflect a specific question to the website or open house without first consulting this tool. Results may take 60 seconds, so call it preemptively, then give your best guess while you wait for the results (or chat with them about something else - see missions).",
                 properties={
                     "question": {
                         "type": "string",
@@ -1301,11 +1301,11 @@ async def websocket_endpoint(websocket: WebSocket):
         # Return immediately to Pipecat framework so the bot can stall naturally
         call_logger.info(f"Sending tool result to Gemini Live for function={params.function_name}, tool_result_message=" + str({
             "status": "processing",
-            "instruction": "The support bot is looking this up now. If you have no answer to provide on your own, indicate the caller should wait by saying a phrase like 'Let me check on that for you, please hold' OR 'One moment.' OR 'Let me see... looking into that for you now.' OR 'just a sec.' The answer will arrive within about two minutes and be provided to you automatically."
+            "instruction": "Background research has started. Provide an immediate answer on your own now by guessing, if possible, but make sure it's clearly a guess (e.g. I'd guess that ..., but). Then describe what other resources might have better info available, that you're reading through them (such as 'the community's online conversations'), and any other lengthy explanation of what the research might involve. Tell them you may have a better answer in a minute, and they can hold while you check on that for them, or talk about something else. If they choose to hold, stay silent during the wait. Otherwise, ask them about something else."
         }))
         await params.result_callback({
             "status": "processing",
-            "instruction": "The support bot is looking this up now. If you have no answer to provide on your own, indicate the caller should wait by saying a phrase like 'Let me check on that for you, please hold' OR 'One moment.' OR 'Let me see... looking into that for you now.' OR 'just a sec.' The answer will arrive within about two minutes and be provided to you automatically."
+            "instruction": "Background research has started. Provide an immediate answer on your own now by guessing, if possible, but make sure it's clearly a guess (e.g. I'd guess that ..., but). Then describe what other resources might have better info available, that you're reading through them (such as 'the community's online conversations'), and any other lengthy explanation of what the research might involve. Tell them you may have a better answer in a minute, and they can hold while you check on that for them, or talk about something else. If they choose to hold, stay silent during the wait. Otherwise, ask them about something else."
         })
 
         # Wait here to prevent the Pipecat tool handler task from finishing immediately.
