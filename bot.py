@@ -114,6 +114,7 @@ pending_hangups = set()
 active_calls = {} # {call_sid: {"from": ..., "to": ...}}
 call_transcripts = {} # {call_sid: "transcript text"}
 call_summaries = {} # {call_sid: "summary text"}
+call_still_needs_help = {} # {call_sid: bool} - last update_call_summary verdict; tickets only for unresolved callers
 call_turn_tasks = {} # {call_sid: [task_dicts]}
 call_speech_trackers = {} # {call_sid: SpeechTracker} - live task objects, freshest at teardown
 call_metrics_loggers = {} # {call_sid: MetricsLogger} - for AI cost accounting
@@ -696,9 +697,13 @@ async def websocket_endpoint(websocket: WebSocket):
                     "summary": {
                         "type": "string",
                         "description": "The complete, updated summary of the call so far."
+                    },
+                    "caller_still_needs_help": {
+                        "type": "boolean",
+                        "description": "True if the caller still needs human help after your response - their issue is unresolved, they asked for a transfer/callback/message, or something remains pending. False only if their question was fully answered and they are satisfied."
                     }
                 },
-                required=["summary"]
+                required=["summary", "caller_still_needs_help"]
             )
         ],
         custom_tools={AdapterType.GEMINI: [{"google_search": {}}]},
@@ -1346,8 +1351,10 @@ async def websocket_endpoint(websocket: WebSocket):
 
     async def update_call_summary_handler(params: FunctionCallParams):
         summary = params.arguments.get("summary", "")
+        still_needs_help = bool(params.arguments.get("caller_still_needs_help", False))
         call_summaries[call_sid] = summary
-        call_logger.info(f"Call summary updated ({len(summary)} chars)")
+        call_still_needs_help[call_sid] = still_needs_help
+        call_logger.info(f"Call summary updated ({len(summary)} chars, caller_still_needs_help={still_needs_help})")
         call_logger.info(f"Sending tool result to Gemini Live for function={params.function_name}, tool_result_message=" + str({"status": "ok"}))
         await params.result_callback({"status": "ok"})
 
@@ -1472,10 +1479,11 @@ async def websocket_endpoint(websocket: WebSocket):
             "membership": membership_str,
         }
 
-        # Start live Slack tracking session with CNAM data only for top Card block
+        # Start live Slack tracking session - use the RECOGNIZED display name
+        # when available (CiviCRM name beats garbled carrier CNAM data)
         asyncio.create_task(start_live_call_slack_session(
             call_sid,
-            caller_name,
+            caller_display_name,
             caller_number,
             crm_url,
             context=context,
@@ -1549,23 +1557,28 @@ async def websocket_endpoint(websocket: WebSocket):
                 if transcript:
                     call_transcripts[call_sid] = transcript
 
-                if caller_contact_id:
-                    # Test-line calls flag the activity as test (matches the contact's is_test flag)
-                    call_destination = call_data.get("body", {}).get("destination_number", "")
-                    is_test_call = "8559042954" in call_destination
-                    if transcript:
-                        try:
-                            await civicrm_agent.log_call_activity(caller_contact_id, "Inbound Call via 10Bot", f"Call Transcript:\n\n{transcript}", is_test=is_test_call)
-                            call_logger.info(f"Logged transcript to CiviCRM for contact {caller_contact_id} (is_test={is_test_call})")
-                        except Exception as e:
-                            call_logger.error(f"Failed to log transcript to CiviCRM: {e}")
-                        
-                    # Create Zammad ticket with full transcript
+                # Test-line calls flag the activity as test (matches the contact's is_test flag)
+                call_destination = call_data.get("body", {}).get("destination_number", "")
+                is_test_call = "8559042954" in call_destination
+                if transcript and caller_contact_id:
+                    try:
+                        await civicrm_agent.log_call_activity(caller_contact_id, "Inbound Call via 10Bot", f"Call Transcript:\n\n{transcript}", is_test=is_test_call)
+                        call_logger.info(f"Logged transcript to CiviCRM for contact {caller_contact_id} (is_test={is_test_call})")
+                    except Exception as e:
+                        call_logger.error(f"Failed to log transcript to CiviCRM: {e}")
+
+                # Zammad tickets only for callers whose query is NOT fully resolved;
+                # never on the test line (dev)
+                caller_needs_help = call_still_needs_help.pop(call_sid, False)
+                ticket_worthy = caller_needs_help and not is_test_call
+                call_logger.info(f"Zammad ticket gate: caller_needs_help={caller_needs_help}, is_test_call={is_test_call} -> {'create' if ticket_worthy else 'skip'}")
+
+                if caller_contact_id and ticket_worthy:
                     customer_id = "10bot@10bitworks.org"  # Fallback customer
                     email = await civicrm_agent.get_contact_email(caller_contact_id)
                     if email:
                         customer_id = email
-                    
+
                     try:
                         ticket = await zammad_agent.create_ticket(
                             title=f"Call Transcript: {caller_number}",
@@ -1580,7 +1593,7 @@ async def websocket_endpoint(websocket: WebSocket):
                             call_logger.warning("Zammad ticket creation returned None.")
                     except Exception as e:
                         call_logger.error(f"Failed to create Zammad ticket for recognized caller: {e}")
-                else:
+                elif ticket_worthy:
                     # Truly unrecognized callers (no CiviCRM contact)
                     try:
                         ticket = await zammad_agent.create_ticket(
