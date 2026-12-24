@@ -1190,6 +1190,11 @@ async def websocket_endpoint(websocket: WebSocket):
                     # iterations can be long, and each injection feeds the
                     # pipeline's idle timer during the wait.
                     timeout = httpx.Timeout(15.0, read=240.0, write=15.0, pool=15.0)
+                    # Pace the interim relays: min 10s between injections so the
+                    # caller gets gaps to respond instead of back-to-back status
+                    # lines (segments arriving sooner are delayed, not dropped).
+                    last_injection_time = 0.0
+                    MIN_RELAY_GAP = 10.0
                     async with httpx.AsyncClient(timeout=timeout) as client:
                         async with client.stream(
                             "POST",
@@ -1224,8 +1229,12 @@ async def websocket_endpoint(websocket: WebSocket):
                                             f"Hermes interim segment #{len(segments)} ({len(seg_text)} chars)"
                                         )
                                         # Inject every interim segment, indefinitely:
-                                        # the model decides how to phrase/handle it.
+                                        # the model decides how to phrase/handle it,
+                                        # paced so the caller gets gaps to respond.
                                         if not is_terminating and len(seg_text) >= 40:
+                                            now_t = asyncio.get_event_loop().time()
+                                            if now_t - last_injection_time < MIN_RELAY_GAP:
+                                                await asyncio.sleep(MIN_RELAY_GAP - (now_t - last_injection_time))
                                             await await_bot_silence()
                                             snippet = seg_text[:220]
                                             await _push_to_context(
@@ -1234,6 +1243,7 @@ async def websocket_endpoint(websocket: WebSocket):
                                                 f"if needed to fill silence: \"{snippet}\" Do not answer the caller's main "
                                                 "question yet - more updates may follow."
                                             )
+                                            last_injection_time = asyncio.get_event_loop().time()
                                     current = []
                                     mode = "reasoning"
                                 if ct:
