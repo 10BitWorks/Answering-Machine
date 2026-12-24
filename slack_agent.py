@@ -527,7 +527,7 @@ async def update_live_call_slack_session(call_sid: str, cnam_name: str, summary:
         return
     session["last_update"] = now
 
-    cnam = session.get("cnam_name") or cnam_name or "Caller"
+    cnam = cnam_name or session.get("display_name") or session.get("cnam_name") or "Caller"
     # Persist the effective display name so the after-call card uses it even
     # when the session started without CNAM (e.g. a contact created mid-call).
     session["display_name"] = cnam
@@ -585,7 +585,7 @@ async def finalize_live_call_slack_session(payload: dict, tasks: list = None, ai
     channel_id = session["channel"] if session else (os.getenv("SLACK_CHANNEL_ID") or os.getenv("RECORDING_SLACK_CHANNEL_ID"))
     thread_ts = session["ts"] if session else None
     
-    cnam_name = (session.get("cnam_name") if session else None) or (session.get("display_name") if session else None) or payload.get("CallerName", "")
+    cnam_name = (session.get("display_name") if session else None) or (session.get("cnam_name") if session else None) or payload.get("CallerName", "")
     crm_url = session.get("crm_url") if session else None
     
     call_info = (session.get("call_info") if session else None) or {}
@@ -945,9 +945,9 @@ async def summarize_recording_and_post(call_sid: str, authed_recording_url: str,
             "Write ONLY what that live summary missed, if anything - do not repeat it. Even on an "
             "ordinary call, note anything about the quality of the interaction worth flagging to the "
             "team: timing issues (long waits, slow responses), UX problems (confusion, misheard words, "
-            "dead air, language mix-ups), attribution mistakes in the live summary, or how the exchange "
-            "went overall. If the live summary already covers everything and the interaction was clean, "
-            "say so in one short sentence. 3-6 sentences max, plain text."
+            "dead air, language mix-ups), or how the exchange went overall. If the live summary already "
+            "covers everything and the interaction was clean, say so in one short sentence. "
+            "3-6 sentences max, plain text."
         )
         async with httpx.AsyncClient(timeout=120.0) as client:
             res = await client.post(
